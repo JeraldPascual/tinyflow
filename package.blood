@@ -1,6 +1,6 @@
 Package {
     name: "tinyflow"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "tinyflow.main"
     caps: [.Env, .Fs, .Stdio]
     test_caps: [.Env, .Fs, .Stdio]
@@ -21,6 +21,7 @@ Package {
                 "user32",
                 "gdi32",
                 "shell32",
+                "urlmon",
                 "kernel32",
                 "ntdll",
                 "ws2_32",
