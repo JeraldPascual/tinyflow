@@ -4,6 +4,13 @@ Package {
     entry: "tinyflow.main"
     caps: [.Env, .Fs, .Stdio]
     test_caps: [.Env, .Fs, .Stdio]
+    windows: Windows {
+        icon: "assets/logo.ico"
+        product: "tinyflow"
+        description: "Offline push-to-talk voice-to-prompt daemon powered by TinyASR"
+        company: "tinyflow contributors"
+        copyright: "Copyright (c) 2027 tinyflow contributors (MIT)"
+    }
     ffi: Ffi {
         symbols: ["tf_*", "tinyasr_*"]
         windows: Link {
@@ -13,6 +20,7 @@ Package {
                 "winmm",
                 "user32",
                 "gdi32",
+                "shell32",
                 "kernel32",
                 "ntdll",
                 "ws2_32",

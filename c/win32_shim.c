@@ -40,6 +40,77 @@ int32_t tf_should_stop(void) {
     return InterlockedCompareExchange(&g_stop_requested, 0, 0) != 0 ? 1 : 0;
 }
 
+void tf_request_stop(void) {
+    InterlockedExchange(&g_stop_requested, 1);
+}
+
+/* Return the UTF-8 directory containing tinyflow.exe (without trailing slash). */
+size_t tf_exe_dir(uint8_t *out, size_t max_len) {
+    if (out == NULL || max_len == 0) {
+        return 0;
+    }
+    wchar_t wpath[MAX_PATH * 4];
+    DWORD wlen = GetModuleFileNameW(NULL, wpath, (DWORD)(sizeof(wpath) / sizeof(wpath[0])));
+    if (wlen == 0 || wlen >= (DWORD)(sizeof(wpath) / sizeof(wpath[0]))) {
+        return 0;
+    }
+    while (wlen > 0 && wpath[wlen - 1] != L'\\' && wpath[wlen - 1] != L'/') {
+        wlen--;
+    }
+    if (wlen > 0) {
+        wlen--; /* strip trailing slash */
+    }
+    wpath[wlen] = L'\0';
+    int u8len = WideCharToMultiByte(CP_UTF8, 0, wpath, (int)wlen, (char *)out, (int)max_len, NULL, NULL);
+    return u8len > 0 ? (size_t)u8len : 0;
+}
+
+/* Pick a sensible default TinyASR worker thread count (1..4 based on CPU cores). */
+uint32_t tf_default_threads(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    DWORD n = si.dwNumberOfProcessors;
+    if (n < 1) return 1;
+    if (n > 4) return 4;
+    return (uint32_t)n;
+}
+
+/* Returns 1 if Windows created a dedicated console window solely for this process
+ * (e.g. launched via Explorer double-click, Raycast, or Start Menu shortcut),
+ * and 0 if running inside an existing terminal (Git Bash, PowerShell, Windows Terminal). */
+int32_t tf_is_standalone_console(void) {
+    DWORD pids[4];
+    DWORD count = GetConsoleProcessList(pids, 4);
+    return (count <= 1) ? 1 : 0;
+}
+
+void tf_hide_console(void) {
+    HWND cw = GetConsoleWindow();
+    if (cw != NULL) {
+        ShowWindow(cw, SW_HIDE);
+    }
+}
+
+void tf_show_error_box(const uint8_t *utf8, size_t utf8_len) {
+    if (utf8 == NULL || utf8_len == 0) {
+        return;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, NULL, 0);
+    if (wlen <= 0) {
+        return;
+    }
+    wchar_t *wbuf = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
+    if (wbuf == NULL) {
+        return;
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, wbuf, wlen);
+    if (written > 0) {
+        wbuf[written] = L'\0';
+        MessageBoxW(NULL, wbuf, L"tinyflow", MB_OK | MB_ICONERROR);
+    }
+    free(wbuf);
+}
+
 uint32_t tf_audio_device_count(void) {
     return (uint32_t)waveInGetNumDevs();
 }

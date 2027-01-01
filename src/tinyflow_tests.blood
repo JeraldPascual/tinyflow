@@ -102,3 +102,13 @@ test "compute_audio_level handles silence and normalizes amplitude" {
     assert compute_audio_level([-0.5, 0.5, -0.5, 0.5]) == 0.5
     assert compute_audio_level([2.0, -2.0]) == 1.0
 }
+
+test "hotkey and paste mode codes round-trip for tray menu sync" {
+    assert hotkey_from_code(hotkey_code(.RightAlt)) == .RightAlt
+    assert hotkey_from_code(hotkey_code(.RightCtrl)) == .RightCtrl
+    assert hotkey_from_code(hotkey_code(.F9)) == .F9
+    assert hotkey_from_code(hotkey_code(.CtrlSpace)) == .CtrlSpace
+    assert paste_mode_from_code(paste_mode_code(.CtrlV)) == .CtrlV
+    assert paste_mode_from_code(paste_mode_code(.ShiftInsert)) == .ShiftInsert
+    assert paste_mode_from_code(paste_mode_code(.TypeUnicode)) == .TypeUnicode
+}

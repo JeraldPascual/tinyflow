@@ -13,7 +13,7 @@ pub struct Args {
     hotkey: str,
     @cli.Command(short: "p", help: "Paste mode: ctrl-v, shift-insert, or type", default: "ctrl-v")
     paste: str,
-    @cli.Command(short: "t", help: "CPU threads for TinyASR (0 = library default)", default: "0")
+    @cli.Command(short: "t", help: "CPU threads for TinyASR (0 = auto, up to 4 cores)", default: "0")
     threads: u32,
     @cli.Command(help: "Beam width for full-context decoding (0 = library default 4, 1 = greedy)", default: "0")
     beam: u32,
@@ -32,23 +32,55 @@ priv fn print_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn resolve_path(flag_val: str, default_val: str, env_key: str) -> str needs { std.sys.Env } {
-    if flag_val != default_val {
-        return flag_val.clone()
+priv struct ModelLookup {
+    flag_val: str
+    default_rel: str
+    filename: str
+    env_key: str
+}
+
+priv fn resolve_model_path(q: ModelLookup) -> str needs { std.sys.Env, std.sys.Fs, Win32Shim } {
+    if q.flag_val != q.default_rel {
+        return q.flag_val.clone()
     }
-    if std.sys.Env.var(env_key) is .Some(v) {
+    if std.sys.Env.var(q.env_key) is .Some(v) {
         if !v.is_empty() {
             return v
         }
     }
-    flag_val.clone()
+    if (std.sys.Fs.exists(q.default_rel) ?? false) {
+        return q.default_rel.clone()
+    }
+    let exe_dir = win32_exe_dir()
+    if !exe_dir.is_empty() {
+        let next_to_exe = std.path.join(std.path.join(exe_dir, "models"), q.filename)
+        if (std.sys.Fs.exists(next_to_exe) ?? false) {
+            return next_to_exe
+        }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        if !local_app.is_empty() {
+            let app_models = std.path.join(std.path.join(std.path.join(local_app, "tinyflow"), "models"), q.filename)
+            if (std.sys.Fs.exists(app_models) ?? false) {
+                return app_models
+            }
+        }
+    }
+    q.default_rel.clone()
 }
 
-priv fn ensure_model_exists(path: str, label: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+priv fn report_startup_error(msg: str, standalone: bool) needs { std.sys.Stdio, Win32Shim } {
+    std.sys.Stdio.eprintln(msg)
+    if standalone {
+        win32_show_error_box(msg)
+    }
+}
+
+priv fn ensure_model_exists(path: str, label: str, standalone: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, Win32Shim } {
     let ok = std.sys.Fs.exists(path) ?? false
     if !ok {
-        std.sys.Stdio.eprintln("tinyflow: missing $label at '$path'")
-        std.sys.Stdio.eprintln("tinyflow: run .\\scripts\\download-models.ps1 or pass --model / --vad")
+        let msg = "tinyflow: missing $label at '$path'.\n\nRun .\\scripts\\download-models.ps1 (or place models in .\\models\\ next to tinyflow.exe)."
+        report_startup_error(msg, standalone)
         return false
     }
     true
@@ -113,15 +145,16 @@ priv fn run_wav_mode(engine: AsrEngine, wav_path: str, lang: str, beam: u32, dry
     0
 }
 
-priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: str, beam: u32, dry_run: bool, no_ui: bool) -> u8 needs { std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMode, lang: str, beam: u32, dry_run: bool, no_ui: bool, standalone: bool) -> u8 needs { std.sys.Stdio, TinyAsrRaw, Win32Shim } {
     if win32_device_count() == 0 {
-        std.sys.Stdio.eprintln("tinyflow: no recording microphone detected by Windows (waveInGetNumDevs == 0)")
+        report_startup_error("tinyflow: no recording microphone detected by Windows (waveInGetNumDevs == 0).", standalone)
         return 2
     }
 
     win32_install_ctrl_handler()
     let hud_enabled = false
     if !no_ui {
+        win32_hud_set_config(initial_hk, initial_paste)
         let hud_rc = win32_hud_init()
         if hud_rc == 0 {
             hud_enabled = true
@@ -130,14 +163,22 @@ priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: s
         }
     }
 
-    let mode_desc = if dry_run { "dry-run (print only)" } else { paste_mode_label(paste_mode) }
-    let ui_desc = if hud_enabled { "pill HUD" } else { "headless" }
-    print_line("[READY] Hold ${hotkey_label(hk)} to speak | paste: $mode_desc | ui: $ui_desc | lang: $lang | Ctrl+C to quit")
+    if standalone && hud_enabled && !dry_run {
+        win32_hide_console()
+        win32_hud_done("Ready · Hold ${hotkey_label(initial_hk)}")
+    }
+
+    let mode_desc = if dry_run { "dry-run (print only)" } else { paste_mode_label(initial_paste) }
+    let ui_desc = if hud_enabled { "pill HUD + tray" } else { "headless" }
+    print_line("[READY] Hold ${hotkey_label(initial_hk)} to speak | paste: $mode_desc | ui: $ui_desc | lang: $lang | Ctrl+C or Tray -> Quit")
 
     // Reusable 8-buffer scratch slice (8 * 640 = 5120 f32 samples = 320 ms).
     let scratch: Vec<f32> = Vec.filled(5120, 0.0)
 
     while !win32_should_stop() {
+        let hk = if hud_enabled { win32_hud_hotkey() } else { initial_hk }
+        let paste_mode = if hud_enabled { win32_hud_paste_mode() } else { initial_paste }
+
         if !win32_is_hotkey_down(hk) {
             win32_sleep(15)
             continue
@@ -220,39 +261,52 @@ priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: s
 }
 
 pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+    let standalone = win32_is_standalone_console() && args.wav.is_empty() && !args.dry_run && !args.no_ui
+
     let .Some(hk) = parse_hotkey(args.hotkey) else {
-        std.sys.Stdio.eprintln("tinyflow: unknown --hotkey '${args.hotkey}' (expected ralt, rctrl, f9, or ctrl+space)")
+        report_startup_error("tinyflow: unknown --hotkey '${args.hotkey}' (expected ralt, rctrl, f9, or ctrl+space)", standalone)
         return 2
     }
     let .Some(paste_mode) = parse_paste_mode(args.paste) else {
-        std.sys.Stdio.eprintln("tinyflow: unknown --paste '${args.paste}' (expected ctrl-v, shift-insert, or type)")
+        report_startup_error("tinyflow: unknown --paste '${args.paste}' (expected ctrl-v, shift-insert, or type)", standalone)
         return 2
     }
 
-    let model_path = resolve_path(args.model, "models/en-es-it-pt.tzf", "TINYFLOW_MODEL")
-    let vad_path = resolve_path(args.vad, "models/silero_vad.onnx", "TINYFLOW_VAD")
+    let model_path = resolve_model_path(ModelLookup {
+        flag_val: args.model.clone(),
+        default_rel: "models/en-es-it-pt.tzf",
+        filename: "en-es-it-pt.tzf",
+        env_key: "TINYFLOW_MODEL",
+    })
+    let vad_path = resolve_model_path(ModelLookup {
+        flag_val: args.vad.clone(),
+        default_rel: "models/silero_vad.onnx",
+        filename: "silero_vad.onnx",
+        env_key: "TINYFLOW_VAD",
+    })
 
-    if !ensure_model_exists(model_path, "TinyASR model") {
+    if !ensure_model_exists(model_path, "TinyASR model", standalone) {
         return 2
     }
-    if !ensure_model_exists(vad_path, "Silero VAD model") {
+    if !ensure_model_exists(vad_path, "Silero VAD model", standalone) {
         return 2
     }
 
+    let threads = if args.threads == 0 { win32_default_threads() } else { args.threads }
     let api_ver = AsrEngine.api_version()
-    print_line("[LOADING] TinyASR C API v$api_ver | model: $model_path")
+    print_line("[LOADING] TinyASR C API v$api_ver | threads: $threads | model: $model_path")
 
-    let engine = AsrEngine.load(model_path, vad_path, args.threads) catch {
+    let engine = AsrEngine.load(model_path, vad_path, threads) catch {
         AsrError.LoadFailed { message } => {
-            std.sys.Stdio.eprintln("tinyflow: failed to load TinyASR models: $message")
+            report_startup_error("tinyflow: failed to load TinyASR models: $message", standalone)
             return 2
         },
         AsrError.InvalidInput { message } => {
-            std.sys.Stdio.eprintln("tinyflow: invalid path: $message")
+            report_startup_error("tinyflow: invalid path: $message", standalone)
             return 2
         },
         _ => {
-            std.sys.Stdio.eprintln("tinyflow: unexpected model load failure")
+            report_startup_error("tinyflow: unexpected model load failure", standalone)
             return 2
         }
     }
@@ -260,7 +314,7 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     let rc = if !args.wav.is_empty() {
         run_wav_mode(engine, args.wav, args.lang, args.beam, args.dry_run, paste_mode)
     } else {
-        run_daemon(engine, hk, paste_mode, args.lang, args.beam, args.dry_run, args.no_ui)
+        run_daemon(engine, hk, paste_mode, args.lang, args.beam, args.dry_run, args.no_ui, standalone)
     }
     engine.close()
     rc

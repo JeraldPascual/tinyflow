@@ -1,12 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Per-pixel alpha Wispr-Flow-style floating pill HUD using pure Win32 GDI
- * + UpdateLayeredWindow (zero UWP, zero GDI+, zero external DLLs).
+extern void tf_request_stop(void);
+
+/* Per-pixel alpha Wispr-Flow-style floating pill HUD + Windows System Tray icon
+ * using pure Win32 GDI + UpdateLayeredWindow + Shell_NotifyIconW (zero UWP/GDI+).
  * Never steals keyboard focus (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT).
  */
 
@@ -16,6 +19,21 @@
 #define HUD_FRAME_MS 33
 #define HUD_DONE_HOLD_MS 1350
 #define HUD_FADE_MS 220
+
+#define WM_TRAYICON (WM_APP + 1)
+#define TRAY_ICON_ID 1
+
+enum {
+    IDM_TITLE = 100,
+    IDM_HK_RALT = 101,
+    IDM_HK_RCTRL = 102,
+    IDM_HK_F9 = 103,
+    IDM_HK_CTRL_SPACE = 104,
+    IDM_PASTE_CTRLV = 201,
+    IDM_PASTE_SHIFTINS = 202,
+    IDM_PASTE_TYPE = 203,
+    IDM_QUIT = 999
+};
 
 enum {
     HUD_STATE_HIDDEN = 0,
@@ -33,12 +51,18 @@ typedef struct {
     volatile LONG ready;
 
     int state;
+    volatile LONG hotkey_mode;
+    volatile LONG paste_mode;
     float target_level;
     float smooth_level;
     float bar_heights[9];
     uint32_t anim_tick;
     DWORD done_since_ms;
     wchar_t preview[96];
+
+    NOTIFYICONDATAW nid;
+    int tray_added;
+    HICON tray_icon;
 
     HDC mem_dc;
     HBITMAP dib;
@@ -393,18 +417,98 @@ static void hud_render(void) {
     ReleaseDC(NULL, screen_dc);
 }
 
+static void hud_show_tray_menu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    HMENU hk_sub = CreatePopupMenu();
+    HMENU paste_sub = CreatePopupMenu();
+    if (!menu || !hk_sub || !paste_sub) {
+        if (menu) DestroyMenu(menu);
+        if (hk_sub) DestroyMenu(hk_sub);
+        if (paste_sub) DestroyMenu(paste_sub);
+        return;
+    }
+
+    LONG hk = InterlockedCompareExchange(&g_hud.hotkey_mode, 0, 0);
+    LONG pm = InterlockedCompareExchange(&g_hud.paste_mode, 0, 0);
+
+    AppendMenuW(hk_sub, MF_STRING | (hk == 0 ? MF_CHECKED : 0), IDM_HK_RALT, L"Right Alt");
+    AppendMenuW(hk_sub, MF_STRING | (hk == 1 ? MF_CHECKED : 0), IDM_HK_RCTRL, L"Right Ctrl");
+    AppendMenuW(hk_sub, MF_STRING | (hk == 2 ? MF_CHECKED : 0), IDM_HK_F9, L"F9");
+    AppendMenuW(hk_sub, MF_STRING | (hk == 3 ? MF_CHECKED : 0), IDM_HK_CTRL_SPACE, L"Ctrl + Space");
+
+    AppendMenuW(paste_sub, MF_STRING | (pm == 0 ? MF_CHECKED : 0), IDM_PASTE_CTRLV, L"Ctrl + V (default)");
+    AppendMenuW(paste_sub, MF_STRING | (pm == 1 ? MF_CHECKED : 0), IDM_PASTE_SHIFTINS, L"Shift + Insert (Git Bash)");
+    AppendMenuW(paste_sub, MF_STRING | (pm == 2 ? MF_CHECKED : 0), IDM_PASTE_TYPE, L"Direct Unicode Typing");
+
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_TITLE, L"tinyflow (Offline TinyASR)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)hk_sub, L"Push-to-Talk Hotkey");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)paste_sub, L"Paste Mode");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quit tinyflow");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    UINT cmd = (UINT)TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+        pt.x, pt.y, 0, hwnd, NULL
+    );
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case IDM_HK_RALT:
+            InterlockedExchange(&g_hud.hotkey_mode, 0);
+            break;
+        case IDM_HK_RCTRL:
+            InterlockedExchange(&g_hud.hotkey_mode, 1);
+            break;
+        case IDM_HK_F9:
+            InterlockedExchange(&g_hud.hotkey_mode, 2);
+            break;
+        case IDM_HK_CTRL_SPACE:
+            InterlockedExchange(&g_hud.hotkey_mode, 3);
+            break;
+        case IDM_PASTE_CTRLV:
+            InterlockedExchange(&g_hud.paste_mode, 0);
+            break;
+        case IDM_PASTE_SHIFTINS:
+            InterlockedExchange(&g_hud.paste_mode, 1);
+            break;
+        case IDM_PASTE_TYPE:
+            InterlockedExchange(&g_hud.paste_mode, 2);
+            break;
+        case IDM_QUIT:
+            tf_request_stop();
+            break;
+        default:
+            break;
+    }
+}
+
 static LRESULT CALLBACK tf_hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_NCHITTEST:
             return HTTRANSPARENT;
+        case WM_TRAYICON:
+            if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU || lp == WM_LBUTTONUP) {
+                hud_show_tray_menu(hwnd);
+            }
+            return 0;
         case WM_TIMER:
             if (wp == HUD_TIMER_ID) {
                 hud_render();
             }
             return 0;
         case WM_DESTROY:
+            if (g_hud.tray_added) {
+                Shell_NotifyIconW(NIM_DELETE, &g_hud.nid);
+                g_hud.tray_added = 0;
+            }
             PostQuitMessage(0);
             return 0;
         default:
@@ -466,6 +570,30 @@ static DWORD WINAPI tf_hud_thread_proc(LPVOID param) {
 
     g_hud.hwnd = hwnd;
     hud_position_window(hwnd);
+
+    /* Register Windows System Tray icon using the EXE's embedded resource icon (ID 1). */
+    HICON hico = (HICON)LoadImageW(
+        wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR
+    );
+    if (hico == NULL) {
+        hico = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
+    } else {
+        g_hud.tray_icon = hico;
+    }
+    memset(&g_hud.nid, 0, sizeof(g_hud.nid));
+    g_hud.nid.cbSize = sizeof(NOTIFYICONDATAW);
+    g_hud.nid.hWnd = hwnd;
+    g_hud.nid.uID = TRAY_ICON_ID;
+    g_hud.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_hud.nid.uCallbackMessage = WM_TRAYICON;
+    g_hud.nid.hIcon = hico;
+    memcpy(g_hud.nid.szTip, L"tinyflow - Offline Voice to Prompt", sizeof(L"tinyflow - Offline Voice to Prompt"));
+    if (Shell_NotifyIconW(NIM_ADD, &g_hud.nid)) {
+        g_hud.tray_added = 1;
+    }
+
     SetTimer(hwnd, HUD_TIMER_ID, HUD_FRAME_MS, NULL);
     InterlockedExchange(&g_hud.ready, 1);
 
@@ -476,6 +604,14 @@ static DWORD WINAPI tf_hud_thread_proc(LPVOID param) {
     }
 
     KillTimer(hwnd, HUD_TIMER_ID);
+    if (g_hud.tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &g_hud.nid);
+        g_hud.tray_added = 0;
+    }
+    if (g_hud.tray_icon) {
+        DestroyIcon(g_hud.tray_icon);
+        g_hud.tray_icon = NULL;
+    }
     if (g_hud.font) {
         DeleteObject(g_hud.font);
         g_hud.font = NULL;
@@ -557,6 +693,19 @@ void tf_hud_set_done(const uint8_t *utf8, size_t utf8_len) {
     memcpy(g_hud.preview, wtmp, sizeof(g_hud.preview));
     g_hud.preview[95] = L'\0';
     LeaveCriticalSection(&g_hud.cs);
+}
+
+void tf_hud_set_config(int32_t hotkey_mode, int32_t paste_mode) {
+    InterlockedExchange(&g_hud.hotkey_mode, (LONG)hotkey_mode);
+    InterlockedExchange(&g_hud.paste_mode, (LONG)paste_mode);
+}
+
+int32_t tf_hud_get_hotkey(void) {
+    return (int32_t)InterlockedCompareExchange(&g_hud.hotkey_mode, 0, 0);
+}
+
+int32_t tf_hud_get_paste_mode(void) {
+    return (int32_t)InterlockedCompareExchange(&g_hud.paste_mode, 0, 0);
 }
 
 void tf_hud_hide(void) {
