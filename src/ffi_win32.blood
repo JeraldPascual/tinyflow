@@ -108,6 +108,9 @@ extern service Win32Shim {
     fn is_standalone_console() -> i32 = "tf_is_standalone_console"
     fn hide_console() = "tf_hide_console"
     fn show_error_box(utf8: [u8]) = "tf_show_error_box"
+    fn open_in_editor(utf8: [u8]) -> i32 = "tf_open_in_editor"
+    fn autostart_is_enabled() -> i32 = "tf_autostart_is_enabled"
+    fn autostart_set(enable: i32) -> i32 = "tf_autostart_set"
     fn audio_device_count() -> u32 = "tf_audio_device_count"
     fn audio_last_error() -> u32 = "tf_audio_last_error"
     fn audio_start() -> i32 = "tf_audio_start"
@@ -124,6 +127,9 @@ extern service Win32Shim {
     fn hud_set_transcribing() = "tf_hud_set_transcribing"
     fn hud_set_done(utf8: [u8]) = "tf_hud_set_done"
     fn hud_set_warn(utf8: [u8]) = "tf_hud_set_warn"
+    fn hud_clear_langs() = "tf_hud_clear_langs"
+    fn hud_add_lang(label: [u8], is_active: i32) = "tf_hud_add_lang"
+    fn hud_take_action() -> i32 = "tf_hud_take_action"
     fn hud_hide() = "tf_hud_hide"
     fn hud_shutdown() = "tf_hud_shutdown"
 }
@@ -160,6 +166,19 @@ pub fn win32_hide_console() needs { Win32Shim } {
 pub fn win32_show_error_box(msg: str) needs { Win32Shim } {
     let bytes = std.bytes.of_str(msg)
     Win32Shim.show_error_box(bytes)
+}
+
+pub fn win32_open_in_editor(path: str) -> i32 needs { Win32Shim } {
+    let bytes = std.bytes.of_str(path)
+    Win32Shim.open_in_editor(bytes)
+}
+
+pub fn win32_autostart_enabled() -> bool needs { Win32Shim } {
+    Win32Shim.autostart_is_enabled() != 0
+}
+
+pub fn win32_set_autostart(enable: bool) -> i32 needs { Win32Shim } {
+    Win32Shim.autostart_set(if enable { 1 } else { 0 })
 }
 
 pub fn win32_device_count() -> u32 needs { Win32Shim } {
@@ -225,6 +244,19 @@ pub fn win32_hud_done(preview: str) needs { Win32Shim } {
 pub fn win32_hud_warn(msg: str) needs { Win32Shim } {
     let bytes = std.bytes.of_str(msg)
     Win32Shim.hud_set_warn(bytes)
+}
+
+pub fn win32_hud_clear_langs() needs { Win32Shim } {
+    Win32Shim.hud_clear_langs()
+}
+
+pub fn win32_hud_add_lang(label: str, is_active: bool) needs { Win32Shim } {
+    let bytes = std.bytes.of_str(label)
+    Win32Shim.hud_add_lang(bytes, if is_active { 1 } else { 0 })
+}
+
+pub fn win32_hud_take_action() -> i32 needs { Win32Shim } {
+    Win32Shim.hud_take_action()
 }
 
 pub fn win32_hud_hide() needs { Win32Shim } {

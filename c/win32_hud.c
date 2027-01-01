@@ -7,6 +7,8 @@
 #include <string.h>
 
 extern void tf_request_stop(void);
+extern int32_t tf_autostart_is_enabled(void);
+extern int32_t tf_autostart_set(int32_t enable);
 
 /* Per-pixel alpha Wispr-Flow-style floating pill HUD + Windows System Tray icon
  * using pure Win32 GDI + UpdateLayeredWindow + Shell_NotifyIconW (zero UWP/GDI+).
@@ -22,6 +24,7 @@ extern void tf_request_stop(void);
 
 #define WM_TRAYICON (WM_APP + 1)
 #define TRAY_ICON_ID 1
+#define HUD_MAX_LANGS 16
 
 enum {
     IDM_TITLE = 100,
@@ -32,6 +35,10 @@ enum {
     IDM_PASTE_CTRLV = 201,
     IDM_PASTE_SHIFTINS = 202,
     IDM_PASTE_TYPE = 203,
+    IDM_LANG_BASE = 300,
+    IDM_LANG_RESCAN = 350,
+    IDM_EDIT_VOCAB = 400,
+    IDM_AUTOSTART = 401,
     IDM_QUIT = 999
 };
 
@@ -54,6 +61,10 @@ typedef struct {
     int state;
     volatile LONG hotkey_mode;
     volatile LONG paste_mode;
+    volatile LONG pending_action; /* -1 = none, 0..15 = lang idx, -2 = rescan models, -3 = edit vocab */
+    int lang_count;
+    int active_lang;
+    wchar_t lang_labels[HUD_MAX_LANGS][64];
     float target_level;
     float smooth_level;
     float bar_heights[9];
@@ -433,10 +444,12 @@ static void hud_render(void) {
 
 static void hud_show_tray_menu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
+    HMENU lang_sub = CreatePopupMenu();
     HMENU hk_sub = CreatePopupMenu();
     HMENU paste_sub = CreatePopupMenu();
-    if (!menu || !hk_sub || !paste_sub) {
+    if (!menu || !lang_sub || !hk_sub || !paste_sub) {
         if (menu) DestroyMenu(menu);
+        if (lang_sub) DestroyMenu(lang_sub);
         if (hk_sub) DestroyMenu(hk_sub);
         if (paste_sub) DestroyMenu(paste_sub);
         return;
@@ -444,6 +457,25 @@ static void hud_show_tray_menu(HWND hwnd) {
 
     LONG hk = InterlockedCompareExchange(&g_hud.hotkey_mode, 0, 0);
     LONG pm = InterlockedCompareExchange(&g_hud.paste_mode, 0, 0);
+    int autostart = tf_autostart_is_enabled();
+
+    EnterCriticalSection(&g_hud.cs);
+    int lc = g_hud.lang_count;
+    int al = g_hud.active_lang;
+    wchar_t labels[HUD_MAX_LANGS][64];
+    for (int i = 0; i < lc && i < HUD_MAX_LANGS; i++) {
+        memcpy(labels[i], g_hud.lang_labels[i], sizeof(labels[i]));
+        labels[i][63] = L'\0';
+    }
+    LeaveCriticalSection(&g_hud.cs);
+
+    for (int i = 0; i < lc && i < HUD_MAX_LANGS; i++) {
+        AppendMenuW(lang_sub, MF_STRING | (i == al ? MF_CHECKED : 0), (UINT_PTR)(IDM_LANG_BASE + i), labels[i]);
+    }
+    if (lc > 0) {
+        AppendMenuW(lang_sub, MF_SEPARATOR, 0, NULL);
+    }
+    AppendMenuW(lang_sub, MF_STRING, IDM_LANG_RESCAN, L"Rescan models folder");
 
     AppendMenuW(hk_sub, MF_STRING | (hk == 0 ? MF_CHECKED : 0), IDM_HK_RALT, L"Right Alt");
     AppendMenuW(hk_sub, MF_STRING | (hk == 1 ? MF_CHECKED : 0), IDM_HK_RCTRL, L"Right Ctrl");
@@ -454,10 +486,14 @@ static void hud_show_tray_menu(HWND hwnd) {
     AppendMenuW(paste_sub, MF_STRING | (pm == 1 ? MF_CHECKED : 0), IDM_PASTE_SHIFTINS, L"Shift + Insert (Git Bash)");
     AppendMenuW(paste_sub, MF_STRING | (pm == 2 ? MF_CHECKED : 0), IDM_PASTE_TYPE, L"Direct Unicode Typing");
 
-    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_TITLE, L"tinyflow (Offline TinyASR)");
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_TITLE, L"tinyflow v0.2.0 (Offline TinyASR)");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)lang_sub, L"Language / Model");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)hk_sub, L"Push-to-Talk Hotkey");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)paste_sub, L"Paste Mode");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_EDIT_VOCAB, L"Edit Custom Vocabulary (vocab.txt)");
+    AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quit tinyflow");
 
@@ -471,6 +507,11 @@ static void hud_show_tray_menu(HWND hwnd) {
     );
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+
+    if (cmd >= IDM_LANG_BASE && cmd < (UINT)(IDM_LANG_BASE + HUD_MAX_LANGS)) {
+        InterlockedExchange(&g_hud.pending_action, (LONG)(cmd - IDM_LANG_BASE));
+        return;
+    }
 
     switch (cmd) {
         case IDM_HK_RALT:
@@ -494,6 +535,26 @@ static void hud_show_tray_menu(HWND hwnd) {
         case IDM_PASTE_TYPE:
             InterlockedExchange(&g_hud.paste_mode, 2);
             break;
+        case IDM_LANG_RESCAN:
+            InterlockedExchange(&g_hud.pending_action, -2);
+            break;
+        case IDM_EDIT_VOCAB:
+            InterlockedExchange(&g_hud.pending_action, -3);
+            break;
+        case IDM_AUTOSTART: {
+            int next_val = autostart ? 0 : 1;
+            if (tf_autostart_set(next_val) == 0) {
+                const char *msg = next_val ? "Start with Windows: ON" : "Start with Windows: OFF";
+                EnterCriticalSection(&g_hud.cs);
+                g_hud.state = HUD_STATE_DONE;
+                g_hud.done_since_ms = GetTickCount();
+                int wn = MultiByteToWideChar(CP_UTF8, 0, msg, -1, g_hud.preview, 95);
+                if (wn <= 0) g_hud.preview[0] = L'\0';
+                g_hud.preview[95] = L'\0';
+                LeaveCriticalSection(&g_hud.cs);
+            }
+            break;
+        }
         case IDM_QUIT:
             tf_request_stop();
             break;
@@ -649,6 +710,8 @@ int32_t tf_hud_init(void) {
     }
     memset(&g_hud, 0, sizeof(g_hud));
     g_hud.running = 1;
+    g_hud.pending_action = -1;
+    g_hud.active_lang = -1;
     InitializeCriticalSection(&g_hud.cs);
     g_hud.cs_init = 1;
 
@@ -728,6 +791,35 @@ int32_t tf_hud_get_hotkey(void) {
 
 int32_t tf_hud_get_paste_mode(void) {
     return (int32_t)InterlockedCompareExchange(&g_hud.paste_mode, 0, 0);
+}
+
+void tf_hud_clear_langs(void) {
+    if (!g_hud.cs_init) return;
+    EnterCriticalSection(&g_hud.cs);
+    g_hud.lang_count = 0;
+    g_hud.active_lang = -1;
+    LeaveCriticalSection(&g_hud.cs);
+}
+
+void tf_hud_add_lang(const uint8_t *label_utf8, size_t len, int32_t is_active) {
+    if (!g_hud.cs_init || label_utf8 == NULL || len == 0) return;
+    EnterCriticalSection(&g_hud.cs);
+    if (g_hud.lang_count < HUD_MAX_LANGS) {
+        int idx = g_hud.lang_count;
+        int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)label_utf8, (int)len, g_hud.lang_labels[idx], 63);
+        if (wn > 0) {
+            g_hud.lang_labels[idx][wn] = L'\0';
+            if (is_active) {
+                g_hud.active_lang = idx;
+            }
+            g_hud.lang_count++;
+        }
+    }
+    LeaveCriticalSection(&g_hud.cs);
+}
+
+int32_t tf_hud_take_action(void) {
+    return (int32_t)InterlockedExchange(&g_hud.pending_action, -1);
 }
 
 void tf_hud_hide(void) {
