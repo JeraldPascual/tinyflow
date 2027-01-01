@@ -1,0 +1,131 @@
+/// Win32 audio capture (winmm), global hotkey polling, and clipboard/SendInput injection FFI.
+namespace tinyflow
+
+@derive(Copy, Eq, Show)
+pub enum Hotkey {
+    RightAlt
+    RightCtrl
+    F9
+    CtrlSpace
+}
+
+@derive(Copy, Eq, Show)
+pub enum PasteMode {
+    CtrlV
+    ShiftInsert
+    TypeUnicode
+}
+
+pub fn parse_hotkey(raw: str) -> Option<Hotkey> {
+    let s = raw.trim()
+    if s == "ralt" || s == "right-alt" || s == "alt" {
+        .Some(.RightAlt)
+    } else if s == "rctrl" || s == "right-ctrl" || s == "ctrl" {
+        .Some(.RightCtrl)
+    } else if s == "f9" || s == "F9" {
+        .Some(.F9)
+    } else if s == "ctrl+space" || s == "ctrl-space" {
+        .Some(.CtrlSpace)
+    } else {
+        .None
+    }
+}
+
+pub fn hotkey_code(hk: Hotkey) -> i32 {
+    match hk {
+        .RightAlt => 0,
+        .RightCtrl => 1,
+        .F9 => 2,
+        .CtrlSpace => 3,
+    }
+}
+
+pub fn hotkey_label(hk: Hotkey) -> str {
+    match hk {
+        .RightAlt => "Right Alt",
+        .RightCtrl => "Right Ctrl",
+        .F9 => "F9",
+        .CtrlSpace => "Ctrl+Space",
+    }
+}
+
+pub fn parse_paste_mode(raw: str) -> Option<PasteMode> {
+    let s = raw.trim()
+    if s == "ctrl-v" || s == "ctrl+v" {
+        .Some(.CtrlV)
+    } else if s == "shift-insert" || s == "shift+insert" {
+        .Some(.ShiftInsert)
+    } else if s == "type" || s == "unicode" {
+        .Some(.TypeUnicode)
+    } else {
+        .None
+    }
+}
+
+pub fn paste_mode_code(mode: PasteMode) -> i32 {
+    match mode {
+        .CtrlV => 0,
+        .ShiftInsert => 1,
+        .TypeUnicode => 2,
+    }
+}
+
+pub fn paste_mode_label(mode: PasteMode) -> str {
+    match mode {
+        .CtrlV => "Ctrl+V",
+        .ShiftInsert => "Shift+Insert",
+        .TypeUnicode => "SendInput Unicode",
+    }
+}
+
+extern service Win32Shim {
+    fn install_ctrl_handler() = "tf_install_ctrl_handler"
+    fn should_stop() -> i32 = "tf_should_stop"
+    fn audio_device_count() -> u32 = "tf_audio_device_count"
+    fn audio_last_error() -> u32 = "tf_audio_last_error"
+    fn audio_start() -> i32 = "tf_audio_start"
+    fn audio_drain_f32(mut out: [f32]) -> std.ffi.CSize = "tf_audio_drain_f32"
+    fn audio_stop_and_drain_f32(mut out: [f32]) -> std.ffi.CSize = "tf_audio_stop_and_drain_f32"
+    fn hotkey_down(mode: i32) -> i32 = "tf_hotkey_down"
+    fn sleep_ms(ms: u32) = "tf_sleep_ms"
+    fn inject_text(utf8: [u8], paste_mode: i32) -> i32 = "tf_inject_text"
+}
+
+pub fn win32_install_ctrl_handler() needs { Win32Shim } {
+    Win32Shim.install_ctrl_handler()
+}
+
+pub fn win32_should_stop() -> bool needs { Win32Shim } {
+    Win32Shim.should_stop() != 0
+}
+
+pub fn win32_device_count() -> u32 needs { Win32Shim } {
+    Win32Shim.audio_device_count()
+}
+
+pub fn win32_audio_start() -> i32 needs { Win32Shim } {
+    Win32Shim.audio_start()
+}
+
+pub fn win32_audio_drain(mut scratch: Vec<f32>) -> u64 needs { Win32Shim } {
+    let n = Win32Shim.audio_drain_f32(mut scratch.items.slice_mut(0, scratch.len()))
+    n.to_u64()
+}
+
+pub fn win32_audio_stop_and_drain(mut scratch: Vec<f32>) -> u64 needs { Win32Shim } {
+    let n = Win32Shim.audio_stop_and_drain_f32(mut scratch.items.slice_mut(0, scratch.len()))
+    n.to_u64()
+}
+
+pub fn win32_is_hotkey_down(hk: Hotkey) -> bool needs { Win32Shim } {
+    Win32Shim.hotkey_down(hotkey_code(hk)) != 0
+}
+
+pub fn win32_sleep(ms: u32) needs { Win32Shim } {
+    Win32Shim.sleep_ms(ms)
+}
+
+pub fn win32_inject_text(text: str, mode: PasteMode) -> i32 needs { Win32Shim } {
+    let bytes = std.bytes.of_str(text)
+    Win32Shim.inject_text(bytes, paste_mode_code(mode))
+}
