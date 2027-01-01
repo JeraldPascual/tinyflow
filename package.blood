@@ -7,7 +7,7 @@ Package {
     windows: Windows {
         icon: "assets/logo.ico"
         product: "tinyflow"
-        description: "Offline push-to-talk voice-to-prompt daemon powered by TinyASR"
+        description: "Offline push-to-talk dictation for Windows 11, powered by TinyASR and fresh Blood"
         company: "tinyflow contributors"
         copyright: "Copyright (c) 2027 tinyflow contributors (MIT)"
     }

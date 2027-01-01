@@ -4,9 +4,15 @@
 
 # tinyflow
 
-A lightweight, 100% offline push-to-talk voice-to-prompt daemon for Windows 11 written in the [Blood](https://github.com/anomalyco/blood) programming language (`0.x`) and powered by [TinyASR](https://github.com/dkaraush/tinyasr) (quantized INT4 Zipformer + Silero VAD).
+> Offline push-to-talk dictation for Windows 11, powered by TinyASR and fresh Blood — 1.8 MB, floating HUD, zero cloud.
 
-Hold a hotkey anywhere in Windows, speak your prompt, release, and `tinyflow` transcribes locally on CPU and pastes punctuated text directly into the active window or terminal.
+`tinyflow` is a tiny, 100% offline push-to-talk voice-to-prompt app for Windows 11 written in the [Blood](https://github.com/anomalyco/blood) programming language (`0.x`) and powered by [TinyASR](https://github.com/dkaraush/tinyasr) (quantized INT4 Zipformer + Silero VAD).
+
+Hold a hotkey anywhere in Windows, speak your prompt, release, and `tinyflow` transcribes locally on CPU and pastes punctuated text straight into the active window or terminal.
+
+<p align="center">
+  <img src="assets/demo.gif" width="760" alt="tinyflow floating HUD dictation demo" />
+</p>
 
 ## How it works
 

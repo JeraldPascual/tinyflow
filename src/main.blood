@@ -1,4 +1,4 @@
-/// `tinyflow`: offline push-to-talk voice-to-prompt daemon for Windows 11 in Blood + TinyASR.
+/// `tinyflow`: offline push-to-talk dictation app for Windows 11 in Blood + TinyASR.
 namespace tinyflow
 
 @derive(cli.Command)
