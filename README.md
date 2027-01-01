@@ -12,7 +12,7 @@ Hold a hotkey anywhere in Windows, speak your prompt, release, and `tinyflow` tr
 
 - **Zero UWP / Microsoft Store dependencies:** Uses classic Win32 `winmm.lib` (`waveInOpen` / `waveInAddBuffer`) for 16 kHz mono PCM microphone capture, `user32.lib` (`GetAsyncKeyState`, clipboard, `SendInput`), and `kernel32.lib`. Runs cleanly on stripped/minimal Windows 11 installs.
 - **Direct Blood FFI:** `src/ffi_tinyasr.blood` binds `dkaraush/tinyasr`'s C API v10 (`tinyasr_load_file`, `tinyasr_session_new`, `tinyasr_session_push`, `tinyasr_session_finish`, `tinyasr_session_free`, `tinyasr_free`) using Blood `extern service` and a `linear struct` handle (`AsrEngine`) to enforce cleanup at compile time.
-- **Small Win32 C shim:** `c/win32_shim.c` (compiled automatically by Blood's `Ffi.windows.c_sources`) handles WinMM ring-buffer polling (no driver callback deadlocks), clipboard UTF-16 conversion with retry on busy locks, and `SendInput` paste/typing injection.
+- **Small Win32 C shims:** `c/win32_shim.c` and `c/win32_hud.c` (compiled automatically by Blood's `Ffi.windows.c_sources`) handle WinMM ring-buffer polling (no driver callback deadlocks), clipboard UTF-16 conversion with retry on busy locks, `SendInput` paste/typing injection, and an anti-aliased bottom-center floating pill HUD (`UpdateLayeredWindow` + `WS_EX_NOACTIVATE` so it never steals keyboard focus).
 - **Offline & private:** Zero network requests during dictation. Models sit on disk (~32 MiB `.tzf` + ~2 MiB `silero_vad.onnx`).
 
 ## Project layout
@@ -21,6 +21,7 @@ Hold a hotkey anywhere in Windows, speak your prompt, release, and `tinyflow` tr
 tinyflow/
   package.blood               # Blood FFI manifest & Windows link settings
   c/win32_shim.c              # WinMM 16 kHz PCM capture, hotkey polling, clipboard/SendInput
+  c/win32_hud.c               # Anti-aliased layered floating pill HUD (never steals focus)
   src/ffi_win32.blood         # Blood extern service wrappers & hotkey/paste enums
   src/ffi_tinyasr.blood       # TinyASR C API v10 FFI, JSON event decoder, 16 kHz WAV reader
   src/main.blood              # CLI flags, push-to-talk event loop, --dry-run, --wav
@@ -83,6 +84,7 @@ This fetches and extracts `models\en-es-it-pt.tzf` and `models\silero_vad.onnx` 
 | `--threads <n>` | `-t` | `0` | TinyASR CPU worker threads (`0` = library default) |
 | `--beam <n>` | | `0` | Full-context beam width (`0` = default `4`, `1` = greedy/fastest) |
 | `--dry-run` | | `false` | Print transcript in terminal without touching clipboard or sending keys |
+| `--no-ui` | | `false` | Disable the floating bottom-center HUD pill (terminal status only) |
 | `--wav <path>` | | | Transcribe a 16 kHz mono 16-bit PCM WAV file once and exit |
 
 ## Development commands

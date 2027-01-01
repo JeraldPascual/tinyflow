@@ -7,11 +7,12 @@ Package {
     ffi: Ffi {
         symbols: ["tf_*", "tinyasr_*"]
         windows: Link {
-            c_sources: ["c/win32_shim.c"]
+            c_sources: ["c/win32_shim.c", "c/win32_hud.c"]
             libs: [
                 "tinyasr",
                 "winmm",
                 "user32",
+                "gdi32",
                 "kernel32",
                 "ntdll",
                 "ws2_32",

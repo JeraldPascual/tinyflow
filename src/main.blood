@@ -19,6 +19,8 @@ pub struct Args {
     beam: u32,
     @cli.Command(help: "Transcribe and print to terminal without clipboard or key injection")
     dry_run: bool,
+    @cli.Command(help: "Disable the floating bottom-center HUD pill (terminal status only)")
+    no_ui: bool,
     @cli.Command(help: "Transcribe a 16 kHz mono 16-bit PCM WAV file once and exit", default: "")
     wav: str,
 }
@@ -111,15 +113,26 @@ priv fn run_wav_mode(engine: AsrEngine, wav_path: str, lang: str, beam: u32, dry
     0
 }
 
-priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: str, beam: u32, dry_run: bool) -> u8 needs { std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: str, beam: u32, dry_run: bool, no_ui: bool) -> u8 needs { std.sys.Stdio, TinyAsrRaw, Win32Shim } {
     if win32_device_count() == 0 {
         std.sys.Stdio.eprintln("tinyflow: no recording microphone detected by Windows (waveInGetNumDevs == 0)")
         return 2
     }
 
     win32_install_ctrl_handler()
+    let hud_enabled = false
+    if !no_ui {
+        let hud_rc = win32_hud_init()
+        if hud_rc == 0 {
+            hud_enabled = true
+        } else {
+            std.sys.Stdio.eprintln("tinyflow: floating HUD unavailable (code $hud_rc), falling back to terminal only")
+        }
+    }
+
     let mode_desc = if dry_run { "dry-run (print only)" } else { paste_mode_label(paste_mode) }
-    print_line("[READY] Hold ${hotkey_label(hk)} to speak | paste: $mode_desc | lang: $lang | Ctrl+C to quit")
+    let ui_desc = if hud_enabled { "pill HUD" } else { "headless" }
+    print_line("[READY] Hold ${hotkey_label(hk)} to speak | paste: $mode_desc | ui: $ui_desc | lang: $lang | Ctrl+C to quit")
 
     // Reusable 8-buffer scratch slice (8 * 640 = 5120 f32 samples = 320 ms).
     let scratch: Vec<f32> = Vec.filled(5120, 0.0)
@@ -150,16 +163,25 @@ priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: s
         }
 
         print_line("[LISTENING...]")
+        if hud_enabled {
+            win32_hud_listening(0.05)
+        }
         while !win32_should_stop() && win32_is_hotkey_down(hk) {
             let n = win32_audio_drain(mut scratch)
             if n > 0 {
                 let chunk = scratch.slice(0, n)
+                if hud_enabled {
+                    win32_hud_listening(compute_audio_level(chunk))
+                }
                 session.push_f32(chunk)
             }
             win32_sleep(15)
         }
 
         print_line("[TRANSCRIBING...]")
+        if hud_enabled {
+            win32_hud_transcribing()
+        }
         let tail = win32_audio_stop_and_drain(mut scratch)
         if tail > 0 {
             let chunk = scratch.slice(0, tail)
@@ -168,8 +190,14 @@ priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: s
 
         let text = session.finish_and_free()
         if text.is_empty() {
+            if hud_enabled {
+                win32_hud_hide()
+            }
             print_line("[READY] (no speech detected)")
         } else if dry_run {
+            if hud_enabled {
+                win32_hud_done(text)
+            }
             print_line("[DRY-RUN] $text")
             print_line("[READY]")
         } else {
@@ -178,8 +206,14 @@ priv fn run_daemon(engine: AsrEngine, hk: Hotkey, paste_mode: PasteMode, lang: s
             if rc != 0 {
                 std.sys.Stdio.eprintln("tinyflow: clipboard/SendInput failed (code $rc)")
             }
+            if hud_enabled {
+                win32_hud_done(text)
+            }
             print_line("[READY]")
         }
+    }
+    if hud_enabled {
+        win32_hud_shutdown()
     }
     print_line("[STOPPED] Shutting down cleanly.")
     0
@@ -226,7 +260,7 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     let rc = if !args.wav.is_empty() {
         run_wav_mode(engine, args.wav, args.lang, args.beam, args.dry_run, paste_mode)
     } else {
-        run_daemon(engine, hk, paste_mode, args.lang, args.beam, args.dry_run)
+        run_daemon(engine, hk, paste_mode, args.lang, args.beam, args.dry_run, args.no_ui)
     }
     engine.close()
     rc

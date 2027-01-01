@@ -89,6 +89,12 @@ extern service Win32Shim {
     fn hotkey_down(mode: i32) -> i32 = "tf_hotkey_down"
     fn sleep_ms(ms: u32) = "tf_sleep_ms"
     fn inject_text(utf8: [u8], paste_mode: i32) -> i32 = "tf_inject_text"
+    fn hud_init() -> i32 = "tf_hud_init"
+    fn hud_set_listening(rms_level: f32) = "tf_hud_set_listening"
+    fn hud_set_transcribing() = "tf_hud_set_transcribing"
+    fn hud_set_done(utf8: [u8]) = "tf_hud_set_done"
+    fn hud_hide() = "tf_hud_hide"
+    fn hud_shutdown() = "tf_hud_shutdown"
 }
 
 pub fn win32_install_ctrl_handler() needs { Win32Shim } {
@@ -128,4 +134,45 @@ pub fn win32_sleep(ms: u32) needs { Win32Shim } {
 pub fn win32_inject_text(text: str, mode: PasteMode) -> i32 needs { Win32Shim } {
     let bytes = std.bytes.of_str(text)
     Win32Shim.inject_text(bytes, paste_mode_code(mode))
+}
+
+pub fn win32_hud_init() -> i32 needs { Win32Shim } {
+    Win32Shim.hud_init()
+}
+
+pub fn win32_hud_listening(rms_level: f32) needs { Win32Shim } {
+    Win32Shim.hud_set_listening(rms_level)
+}
+
+pub fn win32_hud_transcribing() needs { Win32Shim } {
+    Win32Shim.hud_set_transcribing()
+}
+
+pub fn win32_hud_done(preview: str) needs { Win32Shim } {
+    let bytes = std.bytes.of_str(preview)
+    Win32Shim.hud_set_done(bytes)
+}
+
+pub fn win32_hud_hide() needs { Win32Shim } {
+    Win32Shim.hud_hide()
+}
+
+pub fn win32_hud_shutdown() needs { Win32Shim } {
+    Win32Shim.hud_shutdown()
+}
+
+/// Compute normalized [0.0, 1.0] mean-absolute audio level for live HUD waveform bars.
+pub fn compute_audio_level(pcm: [f32]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in 0..pcm.len() {
+        let s = pcm[i].to_f64()
+        let abs_s = if s < 0.0 { -s } else { s }
+        sum += abs_s
+    }
+    let avg = sum / pcm.len().to_f64()
+    let clamped = std.num.clamp(avg, 0.0, 1.0)
+    clamped.to_f32()
 }

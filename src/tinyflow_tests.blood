@@ -95,3 +95,10 @@ test "decode_wav_pcm_16k_mono rejects non-16kHz WAV" {
     }
     assert failed
 }
+
+test "compute_audio_level handles silence and normalizes amplitude" {
+    assert compute_audio_level([]) == 0.0
+    assert compute_audio_level([0.0, 0.0, 0.0]) == 0.0
+    assert compute_audio_level([-0.5, 0.5, -0.5, 0.5]) == 0.5
+    assert compute_audio_level([2.0, -2.0]) == 1.0
+}
