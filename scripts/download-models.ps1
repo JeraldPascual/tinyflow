@@ -22,11 +22,13 @@ if (-not (Test-Path $OutDir)) {
 
 function Expand-GzipFile {
     param([string]$SourceGz, [string]$DestFile)
-    $inStream = [System.IO.File]::OpenRead($SourceGz)
+    $fullSrc = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceGz)
+    $fullDst = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestFile)
+    $inStream = [System.IO.File]::OpenRead($fullSrc)
     try {
         $gzStream = New-Object System.IO.Compression.GZipStream($inStream, [System.IO.Compression.CompressionMode]::Decompress)
         try {
-            $outStream = [System.IO.File]::Create($DestFile)
+            $outStream = [System.IO.File]::Create($fullDst)
             try {
                 $gzStream.CopyTo($outStream)
             } finally {
