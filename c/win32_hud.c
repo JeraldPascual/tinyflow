@@ -39,7 +39,8 @@ enum {
     HUD_STATE_HIDDEN = 0,
     HUD_STATE_LISTENING = 1,
     HUD_STATE_TRANSCRIBING = 2,
-    HUD_STATE_DONE = 3
+    HUD_STATE_DONE = 3,
+    HUD_STATE_WARN = 4
 };
 
 typedef struct {
@@ -262,11 +263,11 @@ static void hud_render(void) {
     LeaveCriticalSection(&g_hud.cs);
 
     float master_alpha = 1.0f;
-    if (state == HUD_STATE_DONE) {
+    if (state == HUD_STATE_DONE || state == HUD_STATE_WARN) {
         DWORD elapsed = GetTickCount() - done_since;
         if (elapsed >= HUD_DONE_HOLD_MS + HUD_FADE_MS) {
             EnterCriticalSection(&g_hud.cs);
-            if (g_hud.state == HUD_STATE_DONE) {
+            if (g_hud.state == HUD_STATE_DONE || g_hud.state == HUD_STATE_WARN) {
                 g_hud.state = HUD_STATE_HIDDEN;
             }
             LeaveCriticalSection(&g_hud.cs);
@@ -300,6 +301,8 @@ static void hud_render(void) {
         pill_w = 198.0f;
     } else if (state == HUD_STATE_DONE) {
         pill_w = 336.0f;
+    } else if (state == HUD_STATE_WARN) {
+        pill_w = 264.0f;
     }
     float pill_h = 42.0f;
     float cx = (float)HUD_CANVAS_W * 0.5f;
@@ -343,6 +346,8 @@ static void hud_render(void) {
                         blend_pixel(&g_hud.pixels[y * HUD_CANVAS_W + x], 229, 57, 69, rim_cov * 0.38f * master_alpha);
                     } else if (state == HUD_STATE_DONE) {
                         blend_pixel(&g_hud.pixels[y * HUD_CANVAS_W + x], 52, 211, 153, rim_cov * 0.32f * master_alpha);
+                    } else if (state == HUD_STATE_WARN) {
+                        blend_pixel(&g_hud.pixels[y * HUD_CANVAS_W + x], 245, 158, 11, rim_cov * 0.42f * master_alpha);
                     } else {
                         blend_pixel(&g_hud.pixels[y * HUD_CANVAS_W + x], 255, 255, 255, rim_cov * 0.14f * master_alpha);
                     }
@@ -397,6 +402,15 @@ static void hud_render(void) {
         draw_crisp_text(g_hud.mem_dc, g_hud.pixels, g_hud.font, label,
                         (int)(left_edge + 38.0f), (int)(cy - 12.0f), (int)(cx + hx - 16.0f), (int)(cy + 12.0f),
                         244, 244, 248, 0.95f * master_alpha);
+    } else if (state == HUD_STATE_WARN) {
+        float dot_x = left_edge + 22.0f;
+        draw_circle(g_hud.pixels, dot_x, cy, 7.5f, 245, 158, 11, 0.22f * master_alpha);
+        draw_circle(g_hud.pixels, dot_x, cy, 4.4f, 245, 158, 11, master_alpha);
+
+        const wchar_t *label = preview[0] != L'\0' ? preview : L"No words recognized";
+        draw_crisp_text(g_hud.mem_dc, g_hud.pixels, g_hud.font, label,
+                        (int)(left_edge + 38.0f), (int)(cy - 12.0f), (int)(cx + hx - 16.0f), (int)(cy + 12.0f),
+                        253, 230, 138, 0.96f * master_alpha);
     }
 
     if (!IsWindowVisible(g_hud.hwnd)) {
@@ -672,7 +686,7 @@ void tf_hud_set_transcribing(void) {
     LeaveCriticalSection(&g_hud.cs);
 }
 
-void tf_hud_set_done(const uint8_t *utf8, size_t utf8_len) {
+static void tf_hud_set_toast(int target_state, const uint8_t *utf8, size_t utf8_len) {
     if (!g_hud.cs_init) return;
     wchar_t wtmp[96];
     wtmp[0] = L'\0';
@@ -688,11 +702,19 @@ void tf_hud_set_done(const uint8_t *utf8, size_t utf8_len) {
         }
     }
     EnterCriticalSection(&g_hud.cs);
-    g_hud.state = HUD_STATE_DONE;
+    g_hud.state = target_state;
     g_hud.done_since_ms = GetTickCount();
     memcpy(g_hud.preview, wtmp, sizeof(g_hud.preview));
     g_hud.preview[95] = L'\0';
     LeaveCriticalSection(&g_hud.cs);
+}
+
+void tf_hud_set_done(const uint8_t *utf8, size_t utf8_len) {
+    tf_hud_set_toast(HUD_STATE_DONE, utf8, utf8_len);
+}
+
+void tf_hud_set_warn(const uint8_t *utf8, size_t utf8_len) {
+    tf_hud_set_toast(HUD_STATE_WARN, utf8, utf8_len);
 }
 
 void tf_hud_set_config(int32_t hotkey_mode, int32_t paste_mode) {

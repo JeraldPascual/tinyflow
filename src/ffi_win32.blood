@@ -123,6 +123,7 @@ extern service Win32Shim {
     fn hud_set_listening(rms_level: f32) = "tf_hud_set_listening"
     fn hud_set_transcribing() = "tf_hud_set_transcribing"
     fn hud_set_done(utf8: [u8]) = "tf_hud_set_done"
+    fn hud_set_warn(utf8: [u8]) = "tf_hud_set_warn"
     fn hud_hide() = "tf_hud_hide"
     fn hud_shutdown() = "tf_hud_shutdown"
 }
@@ -219,6 +220,11 @@ pub fn win32_hud_transcribing() needs { Win32Shim } {
 pub fn win32_hud_done(preview: str) needs { Win32Shim } {
     let bytes = std.bytes.of_str(preview)
     Win32Shim.hud_set_done(bytes)
+}
+
+pub fn win32_hud_warn(msg: str) needs { Win32Shim } {
+    let bytes = std.bytes.of_str(msg)
+    Win32Shim.hud_set_warn(bytes)
 }
 
 pub fn win32_hud_hide() needs { Win32Shim } {

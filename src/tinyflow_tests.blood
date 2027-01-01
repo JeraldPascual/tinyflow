@@ -112,3 +112,12 @@ test "hotkey and paste mode codes round-trip for tray menu sync" {
     assert paste_mode_from_code(paste_mode_code(.ShiftInsert)) == .ShiftInsert
     assert paste_mode_from_code(paste_mode_code(.TypeUnicode)) == .TypeUnicode
 }
+
+test "classify_empty_capture distinguishes short hold, silent mic, and unrecognized speech" {
+    assert classify_empty_capture(1000, 0.2) == .TooShort
+    assert classify_empty_capture(8000, 0.0005) == .SilentMic
+    assert classify_empty_capture(8000, 0.08) == .NoWordsRecognized
+    assert empty_capture_message(.TooShort) == "Hold longer to speak"
+    assert empty_capture_message(.SilentMic) == "No mic audio (muted?)"
+    assert empty_capture_message(.NoWordsRecognized) == "No words recognized"
+}

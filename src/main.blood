@@ -145,6 +145,33 @@ priv fn run_wav_mode(engine: AsrEngine, wav_path: str, lang: str, beam: u32, dry
     0
 }
 
+/// Classify why a hold-to-talk capture produced no transcript so the HUD & terminal show clear feedback.
+@derive(Copy, Eq, Show)
+pub enum EmptyCaptureReason {
+    TooShort
+    SilentMic
+    NoWordsRecognized
+}
+
+pub fn classify_empty_capture(total_samples: u64, peak_level: f32) -> EmptyCaptureReason {
+    // 16000 Hz * 0.2s = 3200 samples minimum hold.
+    if total_samples < 3200 {
+        .TooShort
+    } else if peak_level < 0.002 {
+        .SilentMic
+    } else {
+        .NoWordsRecognized
+    }
+}
+
+pub fn empty_capture_message(reason: EmptyCaptureReason) -> str {
+    match reason {
+        .TooShort => "Hold longer to speak",
+        .SilentMic => "No mic audio (muted?)",
+        .NoWordsRecognized => "No words recognized",
+    }
+}
+
 priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMode, lang: str, beam: u32, dry_run: bool, no_ui: bool, standalone: bool) -> u8 needs { std.sys.Stdio, TinyAsrRaw, Win32Shim } {
     if win32_device_count() == 0 {
         report_startup_error("tinyflow: no recording microphone detected by Windows (waveInGetNumDevs == 0).", standalone)
@@ -187,6 +214,9 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
         let start_rc = win32_audio_start()
         if start_rc != 0 {
             std.sys.Stdio.eprintln("tinyflow: failed to open microphone (MMRESULT $start_rc)")
+            if hud_enabled {
+                win32_hud_warn("Microphone unavailable")
+            }
             while !win32_should_stop() && win32_is_hotkey_down(hk) {
                 win32_sleep(20)
             }
@@ -197,6 +227,9 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
         let .Ok(session) = session_res else {
             let _ = win32_audio_stop_and_drain(mut scratch)
             std.sys.Stdio.eprintln("tinyflow: failed to create TinyASR session for language '$lang'")
+            if hud_enabled {
+                win32_hud_warn("Unsupported lang: $lang")
+            }
             while !win32_should_stop() && win32_is_hotkey_down(hk) {
                 win32_sleep(20)
             }
@@ -207,12 +240,19 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
         if hud_enabled {
             win32_hud_listening(0.05)
         }
+        let total_samples: u64 = 0
+        let peak_level: f32 = 0.0
         while !win32_should_stop() && win32_is_hotkey_down(hk) {
             let n = win32_audio_drain(mut scratch)
             if n > 0 {
                 let chunk = scratch.slice(0, n)
+                let lvl = compute_audio_level(chunk)
+                total_samples += n
+                if lvl > peak_level {
+                    peak_level = lvl
+                }
                 if hud_enabled {
-                    win32_hud_listening(compute_audio_level(chunk))
+                    win32_hud_listening(lvl)
                 }
                 session.push_f32(chunk)
             }
@@ -226,15 +266,23 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
         let tail = win32_audio_stop_and_drain(mut scratch)
         if tail > 0 {
             let chunk = scratch.slice(0, tail)
+            let lvl = compute_audio_level(chunk)
+            total_samples += tail
+            if lvl > peak_level {
+                peak_level = lvl
+            }
             session.push_f32(chunk)
         }
 
         let text = session.finish_and_free()
         if text.is_empty() {
+            let reason = classify_empty_capture(total_samples, peak_level)
+            let warn_msg = empty_capture_message(reason)
             if hud_enabled {
-                win32_hud_hide()
+                win32_hud_warn(warn_msg)
             }
-            print_line("[READY] (no speech detected)")
+            print_line("[WARN] $warn_msg (samples: $total_samples)")
+            print_line("[READY]")
         } else if dry_run {
             if hud_enabled {
                 win32_hud_done(text)
@@ -246,8 +294,10 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
             let rc = win32_inject_text(text, paste_mode)
             if rc != 0 {
                 std.sys.Stdio.eprintln("tinyflow: clipboard/SendInput failed (code $rc)")
-            }
-            if hud_enabled {
+                if hud_enabled {
+                    win32_hud_warn("Paste failed (code $rc)")
+                }
+            } else if hud_enabled {
                 win32_hud_done(text)
             }
             print_line("[READY]")
