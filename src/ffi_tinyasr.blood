@@ -1,0 +1,301 @@
+/// Direct Blood FFI bindings for dkaraush/tinyasr (include/tinyasr.h API v10),
+/// JSON event decoding, and 16 kHz mono WAV decoding for offline/CI verification.
+namespace tinyflow
+
+@repr(transparent)
+@derive(Copy)
+pub struct TinyAsrModels {
+    priv raw: u64
+}
+
+@repr(transparent)
+@derive(Copy)
+pub struct TinyAsrSession {
+    priv raw: u64
+}
+
+extern service TinyAsrRaw {
+    fn version() -> u32 = "tinyasr_version"
+    fn load_file(asr_path: std.ffi.CStr, vad_path: std.ffi.CStr, mut err: [u8]) -> Option<TinyAsrModels> = "tinyasr_load_file"
+    fn set_threads(m: TinyAsrModels, threads: u32) = "tinyasr_set_threads"
+    fn free_models(m: TinyAsrModels) = "tinyasr_free"
+    fn session_new(
+        m: TinyAsrModels,
+        lang: std.ffi.CStr,
+        clock: Option<std.ffi.Ptr<u8>>,
+        beam: u32,
+        low_cpu: i32,
+        mut err: [u8]
+    ) -> Option<TinyAsrSession> = "tinyasr_session_new"
+    fn session_push(s: TinyAsrSession, pcm: [f32]) -> Option<std.ffi.CStr> = "tinyasr_session_push"
+    fn session_finish(s: TinyAsrSession) -> Option<std.ffi.CStr> = "tinyasr_session_finish"
+    fn session_free(s: TinyAsrSession) = "tinyasr_session_free"
+}
+
+pub enum AsrError {
+    LoadFailed { message: str }
+    SessionFailed { message: str }
+    InvalidInput { message: str }
+    InvalidWav { message: str }
+}
+
+priv fn c_err_to_str(buf: [u8]) -> str {
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0 {
+        end += 1
+    }
+    if end == 0 {
+        return "unknown error"
+    }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+/// Safe linear wrapper around `tinyasr_models *` (must be consumed by `.close()`).
+pub linear struct AsrEngine {
+    models: TinyAsrModels
+}
+
+pub fn AsrEngine.load(asr_path: str, vad_path: str, threads: u32) -> AsrEngine needs { TinyAsrRaw } fails { AsrError } {
+    provide { std.mem.Arena } {
+        let c_asr = std.ffi.CStr.from_str(asr_path) catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "ASR model path contains NUL byte" }
+        }
+        let c_vad = std.ffi.CStr.from_str(vad_path) catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "VAD model path contains NUL byte" }
+        }
+        let err_buf: Vec<u8> = Vec.filled(512, 0)
+        let loaded = TinyAsrRaw.load_file(c_asr, c_vad, mut err_buf.items.slice_mut(0, err_buf.len()))
+        let .Some(m) = loaded else {
+            let reason = c_err_to_str(err_buf)
+            fail .LoadFailed { message: reason }
+        }
+        if threads > 0 {
+            TinyAsrRaw.set_threads(m, threads)
+        }
+        AsrEngine { models: m }
+    }
+}
+
+pub fn AsrEngine.api_version() -> u32 needs { TinyAsrRaw } {
+    TinyAsrRaw.version()
+}
+
+pub fn AsrEngine.close(move e: AsrEngine) needs { TinyAsrRaw } {
+    let AsrEngine { models } = e
+    TinyAsrRaw.free_models(models)
+}
+
+/// Safe streaming transcription session around `tinyasr_session *`.
+pub struct AsrSession {
+    handle: TinyAsrSession
+    committed: Vec<str>
+}
+
+pub fn AsrSession.start(e: AsrEngine, lang: str, beam: u32) -> AsrSession needs { TinyAsrRaw } fails { AsrError } {
+    provide { std.mem.Arena } {
+        let c_lang = std.ffi.CStr.from_str(lang) catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "Language code contains NUL byte" }
+        }
+        let err_buf: Vec<u8> = Vec.filled(512, 0)
+        let created = TinyAsrRaw.session_new(
+            e.models,
+            c_lang,
+            Option<std.ffi.Ptr<u8>>.None,
+            beam,
+            0,
+            mut err_buf.items.slice_mut(0, err_buf.len())
+        )
+        let .Some(h) = created else {
+            let reason = c_err_to_str(err_buf)
+            fail .SessionFailed { message: reason }
+        }
+        AsrSession {
+            handle: h,
+            committed: [],
+        }
+    }
+}
+
+pub fn AsrSession.push_f32(mut s: AsrSession, pcm: [f32]) needs { TinyAsrRaw } {
+    if pcm.is_empty() {
+        return
+    }
+    let raw = TinyAsrRaw.session_push(s.handle, pcm)
+    if raw is .Some(cs) {
+        let json = cs.to_str() catch { std.Malformed { .. } => return }
+        apply_tinyasr_events(json, mut s.committed)
+    }
+}
+
+pub fn AsrSession.finish_and_free(move s: AsrSession) -> str needs { TinyAsrRaw } {
+    let words = s.committed
+    let raw = TinyAsrRaw.session_finish(s.handle)
+    if raw is .Some(cs) {
+        if (try cs.to_str()) is .Ok(json) {
+            if !json.is_empty() {
+                apply_tinyasr_events(json, mut words)
+            }
+        }
+    }
+    TinyAsrRaw.session_free(s.handle)
+    join_transcript_words(words)
+}
+
+@derive(std.Json)
+priv struct TinyAsrWord {
+    text: str = ""
+    join: bool = false
+}
+
+@derive(std.Json)
+priv struct TinyAsrEvent {
+    r#type: str = ""
+    words: Vec<TinyAsrWord> = []
+}
+
+/// Apply a TinyASR JSON event array (`commit` / `replace`) onto `committed`.
+/// Pure function so it can be unit-tested on the Blood VM without FFI.
+pub fn apply_tinyasr_events(events_json: str, mut committed: Vec<str>) {
+    let events = std.json.decode<Vec<TinyAsrEvent>>(events_json) catch {
+        std.json.Bad { .. } => return
+    }
+    for ev in events {
+        if ev.r#type == "replace" {
+            committed.clear()
+            for w in ev.words {
+                if !w.text.is_empty() {
+                    if w.join {
+                        committed.push("\u{0001}${w.text}")
+                    } else {
+                        committed.push(w.text.clone())
+                    }
+                }
+            }
+        } else if ev.r#type == "commit" {
+            for w in ev.words {
+                if !w.text.is_empty() {
+                    if w.join {
+                        committed.push("\u{0001}${w.text}")
+                    } else {
+                        committed.push(w.text.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Join committed words into clean punctuated output text.
+pub fn join_transcript_words(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        let w = words[i]
+        if w.is_empty() {
+            continue
+        }
+        if w.starts_with("\u{0001}") {
+            let piece: view str = w[1..]
+            out.push(piece)
+        } else {
+            if !out.is_empty() && !out.ends_with("\n") {
+                out.push(" ")
+            }
+            out.push(w)
+        }
+    }
+    out.trim()
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    let lo = b[off].to_u16()
+    let hi = b[off + 1].to_u16()
+    lo | (hi << 8)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1].to_u32()
+    let b2 = b[off + 2].to_u32()
+    let b3 = b[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Decode a standard 16 kHz, 16-bit signed PCM mono WAV file into normalized `f32` samples.
+pub fn decode_wav_pcm_16k_mono(raw: [u8]) -> Vec<f32> fails { AsrError } {
+    if raw.len() < 44 {
+        fail .InvalidWav { message: "WAV file is too short (< 44 bytes)" }
+    }
+    if raw[0] != 'R' || raw[1] != 'I' || raw[2] != 'F' || raw[3] != 'F' {
+        fail .InvalidWav { message: "missing RIFF header" }
+    }
+    if raw[8] != 'W' || raw[9] != 'A' || raw[10] != 'V' || raw[11] != 'E' {
+        fail .InvalidWav { message: "missing WAVE signature" }
+    }
+
+    let pos: u64 = 12
+    let fmt_found = false
+    let audio_format: u16 = 0
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let bits_per_sample: u16 = 0
+    let data_start: u64 = 0
+    let data_size: u64 = 0
+    let data_found = false
+
+    while pos + 8 <= raw.len() {
+        let c0 = raw[pos]
+        let c1 = raw[pos + 1]
+        let c2 = raw[pos + 2]
+        let c3 = raw[pos + 3]
+        let chunk_size = read_u32_le(raw, pos + 4).to_u64()
+        let body = pos + 8
+        if body + chunk_size > raw.len() {
+            fail .InvalidWav { message: "truncated WAV chunk" }
+        }
+
+        if c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' {
+            if chunk_size < 16 {
+                fail .InvalidWav { message: "invalid fmt chunk size" }
+            }
+            audio_format = read_u16_le(raw, body)
+            channels = read_u16_le(raw, body + 2)
+            sample_rate = read_u32_le(raw, body + 4)
+            bits_per_sample = read_u16_le(raw, body + 14)
+            fmt_found = true
+        } else if c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a' {
+            data_start = body
+            data_size = chunk_size
+            data_found = true
+            break
+        }
+
+        let padded = chunk_size + (chunk_size % 2)
+        pos = body + padded
+    }
+
+    if !fmt_found || !data_found {
+        fail .InvalidWav { message: "WAV missing fmt or data chunk" }
+    }
+    if audio_format != 1 {
+        fail .InvalidWav { message: "only uncompressed PCM (format 1) WAV is supported" }
+    }
+    if channels != 1 {
+        fail .InvalidWav { message: "only mono (1 channel) WAV is supported" }
+    }
+    if sample_rate != 16000 {
+        fail .InvalidWav { message: "only 16000 Hz WAV is supported" }
+    }
+    if bits_per_sample != 16 {
+        fail .InvalidWav { message: "only 16-bit PCM WAV is supported" }
+    }
+
+    let sample_count = data_size / 2
+    let out: Vec<f32> = Vec.with_capacity(sample_count)
+    for i in 0..sample_count {
+        let off = data_start + i * 2
+        let u = read_u16_le(raw, off)
+        let signed_i32: i32 = if u >= 32768 { u.to_i32() - 65536 } else { u.to_i32() }
+        out.push(signed_i32.to_f32() / 32768.0)
+    }
+    out
+}

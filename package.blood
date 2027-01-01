@@ -1,0 +1,34 @@
+Package {
+    name: "tinyflow"
+    version: "0.1.0"
+    entry: "tinyflow.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    windows: Windows {
+        icon: "assets/logo.ico"
+        product: "tinyflow"
+        description: "Offline push-to-talk dictation for Windows 11, powered by TinyASR and fresh Blood"
+        company: "tinyflow contributors"
+        copyright: "Copyright (c) 2027 tinyflow contributors (MIT)"
+    }
+    ffi: Ffi {
+        symbols: ["tf_*", "tinyasr_*"]
+        windows: Link {
+            c_sources: ["c/win32_shim.c", "c/win32_hud.c"]
+            libs: [
+                "tinyasr",
+                "winmm",
+                "user32",
+                "gdi32",
+                "shell32",
+                "kernel32",
+                "ntdll",
+                "ws2_32",
+                "bcrypt",
+                "userenv",
+                "advapi32"
+            ]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

@@ -1,0 +1,71 @@
+name: Build and Release (Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache TinyASR staticlib
+        id: cache-tinyasr
+        uses: actions/cache@v4
+        with:
+          path: vendor/lib/tinyasr.lib
+          key: tinyasr-windows-x86_64-v1
+
+      - name: Build tinyasr.lib (Rust C-API)
+        if: steps.cache-tinyasr.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/dkaraush/tinyasr.git vendor/tinyasr
+          Push-Location vendor/tinyasr
+          cargo build --release --features c-api
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path vendor/lib | Out-Null
+          Copy-Item vendor/tinyasr/target/release/tinyasr.lib vendor/lib/tinyasr.lib
+
+      - name: Upload tinyasr.lib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-windows-x86_64
+          path: vendor/lib/tinyasr.lib
+
+      - name: Install Blood (Windows)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
+          ./install.ps1
+          echo "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - name: Check, lint, and test
+        shell: pwsh
+        run: |
+          blood check
+          blood lint
+          blood test --engine vm
+
+      - name: Build tinyflow-windows-x86_64.exe
+        shell: pwsh
+        run: |
+          blood build --release -o tinyflow-windows-x86_64.exe
+
+      - name: Upload tinyflow binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyflow-windows-x86_64
+          path: tinyflow-windows-x86_64.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: tinyflow-windows-x86_64.exe

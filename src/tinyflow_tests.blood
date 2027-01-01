@@ -1,0 +1,123 @@
+/// Pure VM unit tests for tinyflow (TinyASR JSON event parsing, WAV decoding, CLI option parsing).
+namespace tinyflow
+
+test "parse_hotkey accepts aliases and rejects unknown values" {
+    assert parse_hotkey("ralt") == .Some(.RightAlt)
+    assert parse_hotkey("right-alt") == .Some(.RightAlt)
+    assert parse_hotkey("rctrl") == .Some(.RightCtrl)
+    assert parse_hotkey("f9") == .Some(.F9)
+    assert parse_hotkey("ctrl+space") == .Some(.CtrlSpace)
+    assert parse_hotkey("invalid") == .None
+}
+
+test "parse_paste_mode accepts all three modes" {
+    assert parse_paste_mode("ctrl-v") == .Some(.CtrlV)
+    assert parse_paste_mode("shift-insert") == .Some(.ShiftInsert)
+    assert parse_paste_mode("type") == .Some(.TypeUnicode)
+    assert parse_paste_mode("nope") == .None
+}
+
+test "apply_tinyasr_events accumulates commits and ignores partials" {
+    let words: Vec<str> = []
+    let ev1 = r#"[{"type":"partial","open":[{"text":"hel"}]},{"type":"commit","words":[{"text":"Hello,"},{"text":"world."}]}]"#
+    let ev2 = r#"[{"type":"commit","words":[{"text":"Testing"},{"text":"Blood!"}]}]"#
+    apply_tinyasr_events(ev1, mut words)
+    apply_tinyasr_events(ev2, mut words)
+    assert join_transcript_words(words) == "Hello, world. Testing Blood!"
+}
+
+test "apply_tinyasr_events handles replace and joined punctuation" {
+    let words: Vec<str> = []
+    apply_tinyasr_events(r#"[{"type":"commit","words":[{"text":"Draft"}]}]"#, mut words)
+    apply_tinyasr_events(
+        r#"[{"type":"replace","words":[{"text":"Final"},{"text":"\n\n","join":true},{"text":"paragraph."}]}]"#,
+        mut words
+    )
+    assert join_transcript_words(words) == "Final\n\nparagraph."
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn make_test_wav(sample_rate: u32, channels: u16, samples: [u16]) -> Vec<u8> {
+    let data_bytes: u32 = (samples.len() * 2).to_u32()
+    let riff_size: u32 = 36 + data_bytes
+    let out: Vec<u8> = []
+    // RIFF header
+    for b in std.bytes.of_str("RIFF") { out.push(b) }
+    push_u32_le(mut out, riff_size)
+    for b in std.bytes.of_str("WAVE") { out.push(b) }
+    // fmt chunk
+    for b in std.bytes.of_str("fmt ") { out.push(b) }
+    push_u32_le(mut out, 16)
+    push_u16_le(mut out, 1) // PCM
+    push_u16_le(mut out, channels)
+    push_u32_le(mut out, sample_rate)
+    push_u32_le(mut out, sample_rate * channels.to_u32() * 2)
+    push_u16_le(mut out, channels * 2)
+    push_u16_le(mut out, 16)
+    // data chunk
+    for b in std.bytes.of_str("data") { out.push(b) }
+    push_u32_le(mut out, data_bytes)
+    for i in 0..samples.len() {
+        push_u16_le(mut out, samples[i])
+    }
+    out
+}
+
+test "decode_wav_pcm_16k_mono normalizes signed 16-bit samples" {
+    // 0, +16384 (+0.5), -32768 (-1.0)
+    let wav = make_test_wav(16000, 1, [0, 16384, 32768])
+    let .Ok(pcm) = try decode_wav_pcm_16k_mono(wav) else {
+        assert false
+        return
+    }
+    assert pcm.len() == 3
+    assert pcm[0] == 0.0
+    assert pcm[1] == 0.5
+    assert pcm[2] == -1.0
+}
+
+test "decode_wav_pcm_16k_mono rejects non-16kHz WAV" {
+    let bad = make_test_wav(44100, 1, [0, 0])
+    let failed = match (try decode_wav_pcm_16k_mono(bad)) {
+        .Err(AsrError.InvalidWav { .. }) => true,
+        _ => false,
+    }
+    assert failed
+}
+
+test "compute_audio_level handles silence and normalizes amplitude" {
+    assert compute_audio_level([]) == 0.0
+    assert compute_audio_level([0.0, 0.0, 0.0]) == 0.0
+    assert compute_audio_level([-0.5, 0.5, -0.5, 0.5]) == 0.5
+    assert compute_audio_level([2.0, -2.0]) == 1.0
+}
+
+test "hotkey and paste mode codes round-trip for tray menu sync" {
+    assert hotkey_from_code(hotkey_code(.RightAlt)) == .RightAlt
+    assert hotkey_from_code(hotkey_code(.RightCtrl)) == .RightCtrl
+    assert hotkey_from_code(hotkey_code(.F9)) == .F9
+    assert hotkey_from_code(hotkey_code(.CtrlSpace)) == .CtrlSpace
+    assert paste_mode_from_code(paste_mode_code(.CtrlV)) == .CtrlV
+    assert paste_mode_from_code(paste_mode_code(.ShiftInsert)) == .ShiftInsert
+    assert paste_mode_from_code(paste_mode_code(.TypeUnicode)) == .TypeUnicode
+}
+
+test "classify_empty_capture distinguishes short hold, silent mic, and unrecognized speech" {
+    assert classify_empty_capture(1000, 0.2) == .TooShort
+    assert classify_empty_capture(8000, 0.0005) == .SilentMic
+    assert classify_empty_capture(8000, 0.08) == .NoWordsRecognized
+    assert empty_capture_message(.TooShort) == "Hold longer to speak"
+    assert empty_capture_message(.SilentMic) == "No mic audio (muted?)"
+    assert empty_capture_message(.NoWordsRecognized) == "No words recognized"
+}

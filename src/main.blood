@@ -1,0 +1,382 @@
+/// `tinyflow`: offline push-to-talk dictation app for Windows 11 in Blood + TinyASR.
+namespace tinyflow
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "m", help: "Path to uncompressed TinyASR .tzf model file", default: "models/en-es-it-pt.tzf")
+    model: str,
+    @cli.Command(help: "Path to uncompressed silero_vad.onnx file", default: "models/silero_vad.onnx")
+    vad: str,
+    @cli.Command(short: "l", help: "Language code for TinyASR (e.g. en, es, it, pt)", default: "en")
+    lang: str,
+    @cli.Command(short: "k", help: "Push-to-talk hotkey: ralt, rctrl, f9, or ctrl+space", default: "ralt")
+    hotkey: str,
+    @cli.Command(short: "p", help: "Paste mode: ctrl-v, shift-insert, or type", default: "ctrl-v")
+    paste: str,
+    @cli.Command(short: "t", help: "CPU threads for TinyASR (0 = auto, up to 4 cores)", default: "0")
+    threads: u32,
+    @cli.Command(help: "Beam width for full-context decoding (0 = library default 4, 1 = greedy)", default: "0")
+    beam: u32,
+    @cli.Command(help: "Transcribe and print to terminal without clipboard or key injection")
+    dry_run: bool,
+    @cli.Command(help: "Disable the floating bottom-center HUD pill (terminal status only)")
+    no_ui: bool,
+    @cli.Command(help: "Transcribe a 16 kHz mono 16-bit PCM WAV file once and exit", default: "")
+    wav: str,
+}
+
+priv fn print_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(msg)
+    }
+}
+
+priv struct ModelLookup {
+    flag_val: str
+    default_rel: str
+    filename: str
+    env_key: str
+}
+
+priv fn resolve_model_path(q: ModelLookup) -> str needs { std.sys.Env, std.sys.Fs, Win32Shim } {
+    if q.flag_val != q.default_rel {
+        return q.flag_val.clone()
+    }
+    if std.sys.Env.var(q.env_key) is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if (std.sys.Fs.exists(q.default_rel) ?? false) {
+        return q.default_rel.clone()
+    }
+    let exe_dir = win32_exe_dir()
+    if !exe_dir.is_empty() {
+        let next_to_exe = std.path.join(std.path.join(exe_dir, "models"), q.filename)
+        if (std.sys.Fs.exists(next_to_exe) ?? false) {
+            return next_to_exe
+        }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        if !local_app.is_empty() {
+            let app_models = std.path.join(std.path.join(std.path.join(local_app, "tinyflow"), "models"), q.filename)
+            if (std.sys.Fs.exists(app_models) ?? false) {
+                return app_models
+            }
+        }
+    }
+    q.default_rel.clone()
+}
+
+priv fn report_startup_error(msg: str, standalone: bool) needs { std.sys.Stdio, Win32Shim } {
+    std.sys.Stdio.eprintln(msg)
+    if standalone {
+        win32_show_error_box(msg)
+    }
+}
+
+priv fn ensure_model_exists(path: str, label: str, standalone: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, Win32Shim } {
+    let ok = std.sys.Fs.exists(path) ?? false
+    if !ok {
+        let msg = "tinyflow: missing $label at '$path'.\n\nRun .\\scripts\\download-models.ps1 (or place models in .\\models\\ next to tinyflow.exe)."
+        report_startup_error(msg, standalone)
+        return false
+    }
+    true
+}
+
+priv fn run_wav_mode(engine: AsrEngine, wav_path: str, lang: str, beam: u32, dry_run: bool, paste_mode: PasteMode) -> u8 needs { std.sys.Fs, std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+    let raw = std.sys.Fs.read(wav_path) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("tinyflow: could not read WAV file: $path")
+            return 2
+        }
+    }
+    let pcm = decode_wav_pcm_16k_mono(raw) catch {
+        AsrError.InvalidWav { message } => {
+            std.sys.Stdio.eprintln("tinyflow: invalid WAV: $message")
+            return 2
+        },
+        _ => {
+            std.sys.Stdio.eprintln("tinyflow: WAV decode error")
+            return 2
+        }
+    }
+
+    print_line("[TRANSCRIBING...] $wav_path (${pcm.len()} samples)")
+    let session = AsrSession.start(engine, lang, beam) catch {
+        AsrError.SessionFailed { message } => {
+            std.sys.Stdio.eprintln("tinyflow: session error: $message")
+            return 2
+        },
+        AsrError.InvalidInput { message } => {
+            std.sys.Stdio.eprintln("tinyflow: invalid input: $message")
+            return 2
+        },
+        _ => {
+            std.sys.Stdio.eprintln("tinyflow: failed to start ASR session")
+            return 2
+        }
+    }
+
+    // Stream in 1600-sample (100 ms) chunks to mirror live capture.
+    let offset: u64 = 0
+    while offset < pcm.len() {
+        let end = std.num.min(offset + 1600, pcm.len())
+        let chunk = pcm.slice(offset, end)
+        session.push_f32(chunk)
+        offset = end
+    }
+
+    let text = session.finish_and_free()
+    if text.is_empty() {
+        print_line("[EMPTY] No speech detected.")
+        return 0
+    }
+    print_line("[RESULT] $text")
+    if !dry_run {
+        let rc = win32_inject_text(text, paste_mode)
+        if rc != 0 {
+            std.sys.Stdio.eprintln("tinyflow: paste injection failed (code $rc)")
+            return 1
+        }
+    }
+    0
+}
+
+/// Classify why a hold-to-talk capture produced no transcript so the HUD & terminal show clear feedback.
+@derive(Copy, Eq, Show)
+pub enum EmptyCaptureReason {
+    TooShort
+    SilentMic
+    NoWordsRecognized
+}
+
+pub fn classify_empty_capture(total_samples: u64, peak_level: f32) -> EmptyCaptureReason {
+    // 16000 Hz * 0.2s = 3200 samples minimum hold.
+    if total_samples < 3200 {
+        .TooShort
+    } else if peak_level < 0.002 {
+        .SilentMic
+    } else {
+        .NoWordsRecognized
+    }
+}
+
+pub fn empty_capture_message(reason: EmptyCaptureReason) -> str {
+    match reason {
+        .TooShort => "Hold longer to speak",
+        .SilentMic => "No mic audio (muted?)",
+        .NoWordsRecognized => "No words recognized",
+    }
+}
+
+priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMode, lang: str, beam: u32, dry_run: bool, no_ui: bool, standalone: bool) -> u8 needs { std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+    if win32_device_count() == 0 {
+        report_startup_error("tinyflow: no recording microphone detected by Windows (waveInGetNumDevs == 0).", standalone)
+        return 2
+    }
+
+    win32_install_ctrl_handler()
+    let hud_enabled = false
+    if !no_ui {
+        win32_hud_set_config(initial_hk, initial_paste)
+        let hud_rc = win32_hud_init()
+        if hud_rc == 0 {
+            hud_enabled = true
+        } else {
+            std.sys.Stdio.eprintln("tinyflow: floating HUD unavailable (code $hud_rc), falling back to terminal only")
+        }
+    }
+
+    if standalone && hud_enabled && !dry_run {
+        win32_hide_console()
+        win32_hud_done("Ready · Hold ${hotkey_label(initial_hk)}")
+    }
+
+    let mode_desc = if dry_run { "dry-run (print only)" } else { paste_mode_label(initial_paste) }
+    let ui_desc = if hud_enabled { "pill HUD + tray" } else { "headless" }
+    print_line("[READY] Hold ${hotkey_label(initial_hk)} to speak | paste: $mode_desc | ui: $ui_desc | lang: $lang | Ctrl+C or Tray -> Quit")
+
+    // Reusable 8-buffer scratch slice (8 * 640 = 5120 f32 samples = 320 ms).
+    let scratch: Vec<f32> = Vec.filled(5120, 0.0)
+
+    while !win32_should_stop() {
+        let hk = if hud_enabled { win32_hud_hotkey() } else { initial_hk }
+        let paste_mode = if hud_enabled { win32_hud_paste_mode() } else { initial_paste }
+
+        if !win32_is_hotkey_down(hk) {
+            win32_sleep(15)
+            continue
+        }
+
+        let start_rc = win32_audio_start()
+        if start_rc != 0 {
+            std.sys.Stdio.eprintln("tinyflow: failed to open microphone (MMRESULT $start_rc)")
+            if hud_enabled {
+                win32_hud_warn("Microphone unavailable")
+            }
+            while !win32_should_stop() && win32_is_hotkey_down(hk) {
+                win32_sleep(20)
+            }
+            continue
+        }
+
+        let session_res = try AsrSession.start(engine, lang, beam)
+        let .Ok(session) = session_res else {
+            let _ = win32_audio_stop_and_drain(mut scratch)
+            std.sys.Stdio.eprintln("tinyflow: failed to create TinyASR session for language '$lang'")
+            if hud_enabled {
+                win32_hud_warn("Unsupported lang: $lang")
+            }
+            while !win32_should_stop() && win32_is_hotkey_down(hk) {
+                win32_sleep(20)
+            }
+            continue
+        }
+
+        print_line("[LISTENING...]")
+        if hud_enabled {
+            win32_hud_listening(0.05)
+        }
+        let total_samples: u64 = 0
+        let peak_level: f32 = 0.0
+        while !win32_should_stop() && win32_is_hotkey_down(hk) {
+            let n = win32_audio_drain(mut scratch)
+            if n > 0 {
+                let chunk = scratch.slice(0, n)
+                let lvl = compute_audio_level(chunk)
+                total_samples += n
+                if lvl > peak_level {
+                    peak_level = lvl
+                }
+                if hud_enabled {
+                    win32_hud_listening(lvl)
+                }
+                session.push_f32(chunk)
+            }
+            win32_sleep(15)
+        }
+
+        print_line("[TRANSCRIBING...]")
+        if hud_enabled {
+            win32_hud_transcribing()
+        }
+        let tail = win32_audio_stop_and_drain(mut scratch)
+        if tail > 0 {
+            let chunk = scratch.slice(0, tail)
+            let lvl = compute_audio_level(chunk)
+            total_samples += tail
+            if lvl > peak_level {
+                peak_level = lvl
+            }
+            session.push_f32(chunk)
+        }
+
+        let text = session.finish_and_free()
+        if text.is_empty() {
+            let reason = classify_empty_capture(total_samples, peak_level)
+            let warn_msg = empty_capture_message(reason)
+            if hud_enabled {
+                win32_hud_warn(warn_msg)
+            }
+            print_line("[WARN] $warn_msg (samples: $total_samples)")
+            print_line("[READY]")
+        } else if dry_run {
+            if hud_enabled {
+                win32_hud_done(text)
+            }
+            print_line("[DRY-RUN] $text")
+            print_line("[READY]")
+        } else {
+            print_line("[PASTED] $text")
+            let rc = win32_inject_text(text, paste_mode)
+            if rc != 0 {
+                std.sys.Stdio.eprintln("tinyflow: clipboard/SendInput failed (code $rc)")
+                if hud_enabled {
+                    win32_hud_warn("Paste failed (code $rc)")
+                }
+            } else if hud_enabled {
+                win32_hud_done(text)
+            }
+            print_line("[READY]")
+        }
+    }
+    if hud_enabled {
+        win32_hud_shutdown()
+    }
+    print_line("[STOPPED] Shutting down cleanly.")
+    0
+}
+
+pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+    let standalone = win32_is_standalone_console() && args.wav.is_empty() && !args.dry_run && !args.no_ui
+
+    let .Some(hk) = parse_hotkey(args.hotkey) else {
+        report_startup_error("tinyflow: unknown --hotkey '${args.hotkey}' (expected ralt, rctrl, f9, or ctrl+space)", standalone)
+        return 2
+    }
+    let .Some(paste_mode) = parse_paste_mode(args.paste) else {
+        report_startup_error("tinyflow: unknown --paste '${args.paste}' (expected ctrl-v, shift-insert, or type)", standalone)
+        return 2
+    }
+
+    let model_path = resolve_model_path(ModelLookup {
+        flag_val: args.model.clone(),
+        default_rel: "models/en-es-it-pt.tzf",
+        filename: "en-es-it-pt.tzf",
+        env_key: "TINYFLOW_MODEL",
+    })
+    let vad_path = resolve_model_path(ModelLookup {
+        flag_val: args.vad.clone(),
+        default_rel: "models/silero_vad.onnx",
+        filename: "silero_vad.onnx",
+        env_key: "TINYFLOW_VAD",
+    })
+
+    if !ensure_model_exists(model_path, "TinyASR model", standalone) {
+        return 2
+    }
+    if !ensure_model_exists(vad_path, "Silero VAD model", standalone) {
+        return 2
+    }
+
+    let threads = if args.threads == 0 { win32_default_threads() } else { args.threads }
+    let api_ver = AsrEngine.api_version()
+    print_line("[LOADING] TinyASR C API v$api_ver | threads: $threads | model: $model_path")
+
+    let engine = AsrEngine.load(model_path, vad_path, threads) catch {
+        AsrError.LoadFailed { message } => {
+            report_startup_error("tinyflow: failed to load TinyASR models: $message", standalone)
+            return 2
+        },
+        AsrError.InvalidInput { message } => {
+            report_startup_error("tinyflow: invalid path: $message", standalone)
+            return 2
+        },
+        _ => {
+            report_startup_error("tinyflow: unexpected model load failure", standalone)
+            return 2
+        }
+    }
+
+    let rc = if !args.wav.is_empty() {
+        run_wav_mode(engine, args.wav, args.lang, args.beam, args.dry_run, paste_mode)
+    } else {
+        run_daemon(engine, hk, paste_mode, args.lang, args.beam, args.dry_run, args.no_ui, standalone)
+    }
+    engine.close()
+    rc
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { Win32Shim, TinyAsrRaw } {
+        try {
+            let args = cli.parse_versioned<Args>("tinyflow", "0.1.0", std.os.args())?
+            run_tinyflow(args)
+        } catch {
+            u => cli.report(u),
+        }
+    }
+}

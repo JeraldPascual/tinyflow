@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <rect width="128" height="128" rx="28" fill="#141418"/>
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="url(#bg)"/>
+  <defs>
+    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1E26"/>
+      <stop offset="100%" stop-color="#111115"/>
+    </linearGradient>
+    <linearGradient id="crimson" x1="48" y1="24" x2="80" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E53945"/>
+      <stop offset="100%" stop-color="#9E1B24"/>
+    </linearGradient>
+  </defs>
+  <!-- Sound waves -->
+  <rect x="24" y="54" width="6" height="20" rx="3" fill="#E53945" opacity="0.55"/>
+  <rect x="36" y="42" width="6" height="44" rx="3" fill="#E53945" opacity="0.8"/>
+  <rect x="86" y="42" width="6" height="44" rx="3" fill="#E53945" opacity="0.8"/>
+  <rect x="98" y="54" width="6" height="20" rx="3" fill="#E53945" opacity="0.55"/>
+  <!-- Microphone capsule -->
+  <rect x="50" y="28" width="28" height="44" rx="14" fill="url(#crimson)"/>
+  <path d="M42 64C42 76.15 51.85 86 64 86C76.15 86 86 76.15 86 64" stroke="#F4F4F6" stroke-width="5.5" stroke-linecap="round"/>
+  <line x1="64" y1="86" x2="64" y2="100" stroke="#F4F4F6" stroke-width="5.5" stroke-linecap="round"/>
+  <line x1="50" y1="100" x2="78" y2="100" stroke="#F4F4F6" stroke-width="5.5" stroke-linecap="round"/>
+</svg>
