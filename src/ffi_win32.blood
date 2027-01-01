@@ -108,6 +108,9 @@ extern service Win32Shim {
     fn is_standalone_console() -> i32 = "tf_is_standalone_console"
     fn hide_console() = "tf_hide_console"
     fn show_error_box(utf8: [u8]) = "tf_show_error_box"
+    fn confirm_box(utf8: [u8]) -> i32 = "tf_confirm_box"
+    fn download_file(url: [u8], dest: [u8]) -> i32 = "tf_download_file"
+    fn delete_file(path: [u8]) = "tf_delete_file"
     fn open_in_editor(utf8: [u8]) -> i32 = "tf_open_in_editor"
     fn autostart_is_enabled() -> i32 = "tf_autostart_is_enabled"
     fn autostart_set(enable: i32) -> i32 = "tf_autostart_set"
@@ -166,6 +169,22 @@ pub fn win32_hide_console() needs { Win32Shim } {
 pub fn win32_show_error_box(msg: str) needs { Win32Shim } {
     let bytes = std.bytes.of_str(msg)
     Win32Shim.show_error_box(bytes)
+}
+
+pub fn win32_confirm_box(msg: str) -> bool needs { Win32Shim } {
+    let bytes = std.bytes.of_str(msg)
+    Win32Shim.confirm_box(bytes) != 0
+}
+
+pub fn win32_download_file(url: str, dest: str) -> i32 needs { Win32Shim } {
+    let u = std.bytes.of_str(url)
+    let d = std.bytes.of_str(dest)
+    Win32Shim.download_file(u, d)
+}
+
+pub fn win32_delete_file(path: str) needs { Win32Shim } {
+    let p = std.bytes.of_str(path)
+    Win32Shim.delete_file(p)
 }
 
 pub fn win32_open_in_editor(path: str) -> i32 needs { Win32Shim } {

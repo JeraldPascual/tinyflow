@@ -41,15 +41,15 @@ tinyflow/
 
 ## Quick start
 
-### 1. Download the models (~34 MiB total)
+### 1. Download `tinyflow-windows-x86_64.exe` and double-click it
 
-```powershell
-.\scripts\download-models.ps1
-```
+Grab the latest `tinyflow-windows-x86_64.exe` from [GitHub Releases](https://github.com/JeraldPascual/tinyflow/releases) and double-click it:
+- On first launch, `tinyflow` prompts to download the one-time **~34 MB** TinyASR English model (`en-es-it-pt.tzf`) + Silero VAD (`silero_vad.onnx`) from `TelegramMessenger/TinyASR` on HuggingFace and extracts them natively using Blood's built-in `std.compress.gzip`.
+- After that one-time download, `tinyflow` runs **100% offline**—zero network calls during dictation.
 
-This fetches and extracts `models\en-es-it-pt.tzf` and `models\silero_vad.onnx` from `TelegramMessenger/TinyASR` on HuggingFace.
+*(Optional: you can also pre-download models manually or fetch extra languages like Japanese `ja.tzf` via `.\scripts\download-models.ps1 -ModelName ja.tzf`.)*
 
-### 2. Get `tinyflow.exe` (or build from source)
+### 2. Or build from source
 
 **Option A: No local Rust needed (CI-built `tinyasr.lib` or release binary)**
 - Download `tinyflow-windows-x86_64.exe` from GitHub Releases or Actions artifacts, **or**
@@ -101,6 +101,7 @@ This fetches and extracts `models\en-es-it-pt.tzf` and `models\silero_vad.onnx` 
 | `--vocab-score <n>` | | `2.0` | Context biasing boost score for custom vocabulary |
 | `--dry-run` | | `false` | Print transcript in terminal without touching clipboard or sending keys |
 | `--no-ui` | | `false` | Disable the floating bottom-center HUD pill (terminal status only) |
+| `--no-download` | | `false` | Skip first-run automatic download when default models are missing |
 | `--wav <path>` | | | Transcribe a 16 kHz mono 16-bit PCM WAV file once and exit |
 
 ## Development commands

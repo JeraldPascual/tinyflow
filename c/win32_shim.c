@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <urlmon.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,6 +195,93 @@ int32_t tf_open_in_editor(const uint8_t *utf8_path, size_t utf8_len) {
     }
     free(wbuf);
     return rc;
+}
+
+/* Native Yes/No confirmation dialog for first-run model download. Returns 1 for Yes, 0 for No. */
+int32_t tf_confirm_box(const uint8_t *utf8, size_t utf8_len) {
+    if (utf8 == NULL || utf8_len == 0) {
+        return 0;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, NULL, 0);
+    if (wlen <= 0) {
+        return 0;
+    }
+    wchar_t *wbuf = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
+    if (wbuf == NULL) {
+        return 0;
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, wbuf, wlen);
+    int32_t yes = 0;
+    if (written > 0) {
+        wbuf[written] = L'\0';
+        int ans = MessageBoxW(NULL, wbuf, L"tinyflow - First-Time Setup", MB_YESNO | MB_ICONQUESTION);
+        yes = (ans == IDYES) ? 1 : 0;
+    }
+    free(wbuf);
+    return yes;
+}
+
+/* Download a file over HTTPS using Windows urlmon (follows redirects, respects system TLS/proxy).
+ * Returns 0 on success, non-zero HRESULT/error on failure. */
+int32_t tf_download_file(const uint8_t *url_utf8, size_t url_len,
+                         const uint8_t *dest_utf8, size_t dest_len) {
+    if (url_utf8 == NULL || url_len == 0 || dest_utf8 == NULL || dest_len == 0) {
+        return 1;
+    }
+    int u_wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)url_utf8, (int)url_len, NULL, 0);
+    int d_wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)dest_utf8, (int)dest_len, NULL, 0);
+    if (u_wlen <= 0 || d_wlen <= 0) {
+        return 2;
+    }
+    wchar_t *wurl = (wchar_t *)malloc((size_t)(u_wlen + 1) * sizeof(wchar_t));
+    wchar_t *wdest = (wchar_t *)malloc((size_t)(d_wlen + 1) * sizeof(wchar_t));
+    if (wurl == NULL || wdest == NULL) {
+        free(wurl);
+        free(wdest);
+        return 3;
+    }
+    int uw = MultiByteToWideChar(CP_UTF8, 0, (const char *)url_utf8, (int)url_len, wurl, u_wlen);
+    int dw = MultiByteToWideChar(CP_UTF8, 0, (const char *)dest_utf8, (int)dest_len, wdest, d_wlen);
+    int32_t rc = 4;
+    if (uw > 0 && dw > 0) {
+        wurl[uw] = L'\0';
+        wdest[dw] = L'\0';
+        for (int i = 0; i < dw; i++) {
+            if (wdest[i] == L'/') {
+                wdest[i] = L'\\';
+            }
+        }
+        HRESULT hr = URLDownloadToFileW(NULL, wurl, wdest, 0, NULL);
+        rc = SUCCEEDED(hr) ? 0 : (int32_t)hr;
+    }
+    free(wurl);
+    free(wdest);
+    return rc;
+}
+
+void tf_delete_file(const uint8_t *utf8_path, size_t utf8_len) {
+    if (utf8_path == NULL || utf8_len == 0) {
+        return;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8_path, (int)utf8_len, NULL, 0);
+    if (wlen <= 0) {
+        return;
+    }
+    wchar_t *wbuf = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
+    if (wbuf == NULL) {
+        return;
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8_path, (int)utf8_len, wbuf, wlen);
+    if (written > 0) {
+        wbuf[written] = L'\0';
+        for (int i = 0; i < written; i++) {
+            if (wbuf[i] == L'/') {
+                wbuf[i] = L'\\';
+            }
+        }
+        DeleteFileW(wbuf);
+    }
+    free(wbuf);
 }
 
 uint32_t tf_audio_device_count(void) {

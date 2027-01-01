@@ -27,6 +27,8 @@ pub struct Args {
     dry_run: bool,
     @cli.Command(help: "Disable the floating bottom-center HUD pill (terminal status only)")
     no_ui: bool,
+    @cli.Command(help: "Disable first-run automatic model download when default models are missing")
+    no_download: bool,
     @cli.Command(help: "Transcribe a 16 kHz mono 16-bit PCM WAV file once and exit", default: "")
     wav: str,
 }
@@ -200,6 +202,119 @@ priv fn report_startup_error(msg: str, standalone: bool) needs { std.sys.Stdio, 
     if standalone {
         win32_show_error_box(msg)
     }
+}
+
+priv const HF_MODELS_BASE: str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models"
+
+priv fn choose_download_models_dir() -> str needs { std.sys.Env, std.sys.Fs, Win32Shim } {
+    let exe_dir = win32_exe_dir()
+    if !exe_dir.is_empty() {
+        let candidate = std.path.join(exe_dir, "models")
+        if (try std.sys.Fs.make_dir_all(candidate)).is_ok() {
+            return candidate
+        }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        if !local_app.is_empty() {
+            let candidate = std.path.join(std.path.join(local_app, "tinyflow"), "models")
+            if (try std.sys.Fs.make_dir_all(candidate)).is_ok() {
+                return candidate
+            }
+        }
+    }
+    if (try std.sys.Fs.make_dir_all("models")).is_ok() {
+        return "models"
+    }
+    "models"
+}
+
+/// Decompress a gzip-compressed model blob in pure Blood (`std.compress.gzip`).
+pub fn gunzip_model_bytes(gz_bytes: [u8]) -> Vec<u8> fails { std.compress.gzip.Error } {
+    std.compress.gzip.decompress(gz_bytes, 67_108_864)?
+}
+
+priv fn download_and_extract_model(url: str, dest_path: str, label: str, standalone: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, Win32Shim } {
+    let gz_path = "${dest_path}.gz"
+    print_line("[SETUP] Downloading $label from $url ...")
+    let dl_rc = win32_download_file(url, gz_path)
+    if dl_rc != 0 {
+        win32_delete_file(gz_path)
+        report_startup_error("tinyflow: failed to download $label (code $dl_rc).\nCheck your internet connection or run .\\scripts\\download-models.ps1.", standalone)
+        return false
+    }
+
+    print_line("[SETUP] Extracting $label -> $dest_path ...")
+    let gz_raw = std.sys.Fs.read(gz_path) catch {
+        std.sys.IoError { path, .. } => {
+            win32_delete_file(gz_path)
+            report_startup_error("tinyflow: could not read downloaded archive: $path", standalone)
+            return false
+        }
+    }
+    let plain = gunzip_model_bytes(gz_raw) catch {
+        _ => {
+            win32_delete_file(gz_path)
+            report_startup_error("tinyflow: failed to decompress $label archive.", standalone)
+            return false
+        }
+    }
+    std.sys.Fs.write(dest_path, plain) catch {
+        std.sys.IoError { path, .. } => {
+            win32_delete_file(gz_path)
+            report_startup_error("tinyflow: failed to write extracted model: $path", standalone)
+            return false
+        }
+    }
+    win32_delete_file(gz_path)
+    print_line("[SETUP] Ready: $dest_path")
+    true
+}
+
+priv fn maybe_download_default_models(
+    mut model_path: str,
+    mut vad_path: str,
+    using_default_model: bool,
+    using_default_vad: bool,
+    standalone: bool,
+    no_download: bool
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Win32Shim } {
+    let need_asr = !(std.sys.Fs.exists(model_path) ?? false)
+    let need_vad = !(std.sys.Fs.exists(vad_path) ?? false)
+    if !need_asr && !need_vad {
+        return true
+    }
+    if no_download {
+        return true
+    }
+    if (need_asr && !using_default_model) || (need_vad && !using_default_vad) {
+        return true
+    }
+
+    let target_dir = choose_download_models_dir()
+    if standalone {
+        let prompt = "TinyASR speech models (~34 MB) are not installed yet.\n\nDownload them now from HuggingFace (TelegramMessenger/TinyASR) into:\n$target_dir\n\nAfter this one-time download, tinyflow runs 100% offline."
+        if !win32_confirm_box(prompt) {
+            return false
+        }
+    } else {
+        print_line("[SETUP] Default speech models missing; downloading one-time (~34 MB) into $target_dir ...")
+    }
+
+    if need_asr {
+        let dst = std.path.join(target_dir, "en-es-it-pt.tzf")
+        if !download_and_extract_model("${HF_MODELS_BASE}/en-es-it-pt.tzf.gz", dst, "en-es-it-pt.tzf (~32 MB)", standalone) {
+            return false
+        }
+        model_path = dst
+    }
+    if need_vad {
+        let dst = std.path.join(target_dir, "silero_vad.onnx")
+        if !download_and_extract_model("${HF_MODELS_BASE}/silero_vad.onnx.gz", dst, "silero_vad.onnx (~2 MB)", standalone) {
+            return false
+        }
+        vad_path = dst
+    }
+    true
 }
 
 priv fn ensure_model_exists(path: str, label: str, standalone: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, Win32Shim } {
@@ -528,6 +643,8 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     }
     let vocab_score = vocab_score_f64.to_f32()
 
+    let using_default_model = args.model == "models/en-es-it-pt.tzf"
+    let using_default_vad = args.vad == "models/silero_vad.onnx"
     let model_path = resolve_model_path(ModelLookup {
         flag_val: args.model.clone(),
         default_rel: "models/en-es-it-pt.tzf",
@@ -541,6 +658,10 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
         env_key: "TINYFLOW_VAD",
     })
     let vocab_path = resolve_vocab_path(args.vocab)
+
+    if !maybe_download_default_models(mut model_path, mut vad_path, using_default_model, using_default_vad, standalone, args.no_download) {
+        return 2
+    }
 
     if !ensure_model_exists(model_path, "TinyASR model", standalone) {
         return 2
@@ -595,7 +716,7 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { Win32Shim, TinyAsrRaw } {
         try {
-            let args = cli.parse_versioned<Args>("tinyflow", "0.2.0", std.os.args())?
+            let args = cli.parse_versioned<Args>("tinyflow", "0.2.1", std.os.args())?
             run_tinyflow(args)
         } catch {
             u => cli.report(u),

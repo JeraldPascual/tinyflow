@@ -140,3 +140,13 @@ test "langs_from_model_filename and friendly_lang_label" {
     assert friendly_lang_label("ja") == "Japanese (ja)"
     assert friendly_lang_label("tl") == "tl"
 }
+
+test "gunzip_model_bytes decompresses gzip payload cleanly" {
+    let sample = std.bytes.of_str("tinyflow-model-payload-check")
+    let gz = std.compress.gzip.compress(sample)
+    let .Ok(plain) = try gunzip_model_bytes(gz) else {
+        assert false
+        return
+    }
+    assert plain.eq(sample)
+}
