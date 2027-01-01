@@ -4,5 +4,6 @@
 *.ilk
 vendor/
 models/
+vocab.txt
 .blood/
 target/

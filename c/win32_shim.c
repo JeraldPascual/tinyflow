@@ -173,7 +173,23 @@ int32_t tf_open_in_editor(const uint8_t *utf8_path, size_t utf8_len) {
     int32_t rc = 4;
     if (written > 0) {
         wbuf[written] = L'\0';
+        for (int i = 0; i < written; i++) {
+            if (wbuf[i] == L'/') {
+                wbuf[i] = L'\\';
+            }
+        }
         INT_PTR res = (INT_PTR)ShellExecuteW(NULL, L"open", wbuf, NULL, NULL, SW_SHOWNORMAL);
+        if (res <= 32) {
+            wchar_t *quoted = (wchar_t *)malloc((size_t)(written + 3) * sizeof(wchar_t));
+            if (quoted != NULL) {
+                quoted[0] = L'"';
+                memcpy(quoted + 1, wbuf, (size_t)written * sizeof(wchar_t));
+                quoted[written + 1] = L'"';
+                quoted[written + 2] = L'\0';
+                res = (INT_PTR)ShellExecuteW(NULL, L"open", L"notepad.exe", quoted, NULL, SW_SHOWNORMAL);
+                free(quoted);
+            }
+        }
         rc = (res > 32) ? 0 : 5;
     }
     free(wbuf);
