@@ -121,3 +121,22 @@ test "classify_empty_capture distinguishes short hold, silent mic, and unrecogni
     assert empty_capture_message(.SilentMic) == "No mic audio (muted?)"
     assert empty_capture_message(.NoWordsRecognized) == "No words recognized"
 }
+
+test "parse_vocab_lines strips comments and merges CLI words" {
+    let raw = "# header comment\n\n  TinyASR \nBlood\n# skipped\nRaycast\n"
+    assert parse_vocab_lines(raw, "skibidi, winget") == "TinyASR, Blood, Raycast, skibidi, winget"
+    assert parse_vocab_lines("", "") == ""
+}
+
+test "langs_from_model_filename and friendly_lang_label" {
+    let multi = langs_from_model_filename("en-es-it-pt.tzf")
+    assert multi.len() == 4
+    assert multi[0] == "en"
+    assert multi[3] == "pt"
+    let single = langs_from_model_filename("ja.tzf")
+    assert single.len() == 1
+    assert single[0] == "ja"
+    assert friendly_lang_label("en") == "English (en)"
+    assert friendly_lang_label("ja") == "Japanese (ja)"
+    assert friendly_lang_label("tl") == "tl"
+}

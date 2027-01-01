@@ -7,7 +7,7 @@ pub struct Args {
     model: str,
     @cli.Command(help: "Path to uncompressed silero_vad.onnx file", default: "models/silero_vad.onnx")
     vad: str,
-    @cli.Command(short: "l", help: "Language code for TinyASR (e.g. en, es, it, pt)", default: "en")
+    @cli.Command(short: "l", help: "Language code for TinyASR (e.g. en, es, it, pt, ja)", default: "en")
     lang: str,
     @cli.Command(short: "k", help: "Push-to-talk hotkey: ralt, rctrl, f9, or ctrl+space", default: "ralt")
     hotkey: str,
@@ -17,6 +17,12 @@ pub struct Args {
     threads: u32,
     @cli.Command(help: "Beam width for full-context decoding (0 = library default 4, 1 = greedy)", default: "0")
     beam: u32,
+    @cli.Command(help: "Path to custom vocabulary file (one word/phrase per line)", default: "")
+    vocab: str,
+    @cli.Command(short: "w", help: "Comma-separated custom words to bias recognition", default: "")
+    words: str,
+    @cli.Command(help: "Context biasing score boost for custom vocabulary (default 2.0)", default: "2.0")
+    vocab_score: str,
     @cli.Command(help: "Transcribe and print to terminal without clipboard or key injection")
     dry_run: bool,
     @cli.Command(help: "Disable the floating bottom-center HUD pill (terminal status only)")
@@ -25,18 +31,40 @@ pub struct Args {
     wav: str,
 }
 
-priv fn print_line(msg: str) needs { std.sys.Stdio } {
-    let line = "$msg\n"
-    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln(msg)
-    }
-}
-
 priv struct ModelLookup {
     flag_val: str
     default_rel: str
     filename: str
     env_key: str
+}
+
+priv struct LangChoice {
+    model_path: str
+    lang_code: str
+    label: str
+}
+
+priv struct DaemonConfig {
+    initial_hk: Hotkey
+    initial_paste: PasteMode
+    initial_model: str
+    vad_path: str
+    initial_lang: str
+    threads: u32
+    beam: u32
+    vocab_path: str
+    extra_words: str
+    vocab_score: f32
+    dry_run: bool
+    no_ui: bool
+    standalone: bool
+}
+
+priv fn print_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(msg)
+    }
 }
 
 priv fn resolve_model_path(q: ModelLookup) -> str needs { std.sys.Env, std.sys.Fs, Win32Shim } {
@@ -69,6 +97,104 @@ priv fn resolve_model_path(q: ModelLookup) -> str needs { std.sys.Env, std.sys.F
     q.default_rel.clone()
 }
 
+priv fn resolve_vocab_path(flag_val: str) -> str needs { std.sys.Env, std.sys.Fs, Win32Shim } {
+    if !flag_val.is_empty() {
+        return flag_val.clone()
+    }
+    if std.sys.Env.var("TINYFLOW_VOCAB") is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if (std.sys.Fs.exists("vocab.txt") ?? false) {
+        return "vocab.txt"
+    }
+    let exe_dir = win32_exe_dir()
+    if !exe_dir.is_empty() {
+        let next_to_exe = std.path.join(exe_dir, "vocab.txt")
+        if (std.sys.Fs.exists(next_to_exe) ?? false) {
+            return next_to_exe
+        }
+        return next_to_exe
+    }
+    "vocab.txt"
+}
+
+priv fn load_vocab_text(vocab_path: str, extra_words: str) -> str needs { std.sys.Fs } {
+    let raw = ""
+    if !vocab_path.is_empty() && (std.sys.Fs.exists(vocab_path) ?? false) {
+        let opt: Option<str> = try std.sys.Fs.read_text(vocab_path)
+        if opt is .Some(text) {
+            raw = text
+        }
+    }
+    parse_vocab_lines(raw, extra_words)
+}
+
+priv fn ensure_vocab_starter(vocab_path: str) -> bool needs { std.sys.Fs } {
+    if vocab_path.is_empty() {
+        return false
+    }
+    if (std.sys.Fs.exists(vocab_path) ?? false) {
+        return true
+    }
+    let starter = "# tinyflow custom vocabulary (one word or phrase per line)\n# Save this file and hold your hotkey; changes apply immediately.\nBlood\nTinyASR\nRaycast\ntinyflow\n"
+    (try std.sys.write_text(vocab_path, starter)).is_ok()
+}
+
+priv fn discover_lang_choices(active_model: str, active_langs: [str]) -> Vec<LangChoice> needs { std.sys.Fs } {
+    let choices: Vec<LangChoice> = []
+    let seen: Set<str> = Set.new()
+
+    // Always include the currently loaded model's authoritative languages first.
+    for i in 0..active_langs.len() {
+        let code = active_langs[i]
+        let key = "${active_model}|${code}"
+        if seen.insert(key) {
+            choices.push(LangChoice {
+                model_path: active_model.clone(),
+                lang_code: code.clone(),
+                label: friendly_lang_label(code),
+            })
+        }
+    }
+
+    // Scan sibling `.tzf` files in the same models directory.
+    if (try std.path.parent(active_model)) is .Ok(dir) {
+        if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+            for entry in entries {
+                if entry.kind is .File && entry.name.ends_with(".tzf") {
+                    let full = std.path.join(dir, entry.name)
+                    if full == active_model {
+                        continue
+                    }
+                    let inferred = langs_from_model_filename(entry.name)
+                    for code in inferred {
+                        let key = "${full}|${code}"
+                        if seen.insert(key) {
+                            choices.push(LangChoice {
+                                model_path: full.clone(),
+                                lang_code: code.clone(),
+                                label: friendly_lang_label(code),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    choices
+}
+
+priv fn sync_tray_langs(choices: [LangChoice], active_model: str, active_lang: str) needs { Win32Shim } {
+    win32_hud_clear_langs()
+    for i in 0..choices.len() {
+        let c = choices[i]
+        let is_cur = c.model_path == active_model && c.lang_code == active_lang
+        win32_hud_add_lang(c.label, is_cur)
+    }
+}
+
 priv fn report_startup_error(msg: str, standalone: bool) needs { std.sys.Stdio, Win32Shim } {
     std.sys.Stdio.eprintln(msg)
     if standalone {
@@ -86,7 +212,7 @@ priv fn ensure_model_exists(path: str, label: str, standalone: bool) -> bool nee
     true
 }
 
-priv fn run_wav_mode(engine: AsrEngine, wav_path: str, lang: str, beam: u32, dry_run: bool, paste_mode: PasteMode) -> u8 needs { std.sys.Fs, std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+priv fn run_wav_mode(engine: AsrEngine, wav_path: str, lang: str, beam: u32, vocab_text: str, vocab_score: f32, dry_run: bool, paste_mode: PasteMode) -> u8 needs { std.sys.Fs, std.sys.Stdio, TinyAsrRaw, Win32Shim } {
     let raw = std.sys.Fs.read(wav_path) catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("tinyflow: could not read WAV file: $path")
@@ -118,6 +244,9 @@ priv fn run_wav_mode(engine: AsrEngine, wav_path: str, lang: str, beam: u32, dry
             std.sys.Stdio.eprintln("tinyflow: failed to start ASR session")
             return 2
         }
+    }
+    if !vocab_text.is_empty() {
+        session.set_context(vocab_text, vocab_score)
     }
 
     // Stream in 1600-sample (100 ms) chunks to mirror live capture.
@@ -172,39 +301,105 @@ pub fn empty_capture_message(reason: EmptyCaptureReason) -> str {
     }
 }
 
-priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMode, lang: str, beam: u32, dry_run: bool, no_ui: bool, standalone: bool) -> u8 needs { std.sys.Stdio, TinyAsrRaw, Win32Shim } {
+priv fn run_daemon(cfg: DaemonConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, TinyAsrRaw, Win32Shim } {
     if win32_device_count() == 0 {
-        report_startup_error("tinyflow: no recording microphone detected by Windows (waveInGetNumDevs == 0).", standalone)
+        report_startup_error("tinyflow: no recording microphone detected by Windows (waveInGetNumDevs == 0).", cfg.standalone)
         return 2
     }
 
+    let api_ver = AsrEngine.api_version()
+    print_line("[LOADING] TinyASR C API v$api_ver | threads: ${cfg.threads} | model: ${cfg.initial_model}")
+    let engine = AsrEngine.load(cfg.initial_model, cfg.vad_path, cfg.threads) catch {
+        AsrError.LoadFailed { message } => {
+            report_startup_error("tinyflow: failed to load TinyASR models: $message", cfg.standalone)
+            return 2
+        },
+        AsrError.InvalidInput { message } => {
+            report_startup_error("tinyflow: invalid path: $message", cfg.standalone)
+            return 2
+        },
+        _ => {
+            report_startup_error("tinyflow: unexpected model load failure", cfg.standalone)
+            return 2
+        }
+    }
+
     win32_install_ctrl_handler()
+    let active_model = cfg.initial_model.clone()
+    let active_lang = cfg.initial_lang.clone()
+    let choices = discover_lang_choices(active_model, engine.languages())
+
     let hud_enabled = false
-    if !no_ui {
-        win32_hud_set_config(initial_hk, initial_paste)
+    if !cfg.no_ui {
+        win32_hud_set_config(cfg.initial_hk, cfg.initial_paste)
         let hud_rc = win32_hud_init()
         if hud_rc == 0 {
             hud_enabled = true
+            sync_tray_langs(choices, active_model, active_lang)
         } else {
             std.sys.Stdio.eprintln("tinyflow: floating HUD unavailable (code $hud_rc), falling back to terminal only")
         }
     }
 
-    if standalone && hud_enabled && !dry_run {
+    if cfg.standalone && hud_enabled && !cfg.dry_run {
         win32_hide_console()
-        win32_hud_done("Ready · Hold ${hotkey_label(initial_hk)}")
+        win32_hud_done("Ready · Hold ${hotkey_label(cfg.initial_hk)}")
     }
 
-    let mode_desc = if dry_run { "dry-run (print only)" } else { paste_mode_label(initial_paste) }
+    let mode_desc = if cfg.dry_run { "dry-run (print only)" } else { paste_mode_label(cfg.initial_paste) }
     let ui_desc = if hud_enabled { "pill HUD + tray" } else { "headless" }
-    print_line("[READY] Hold ${hotkey_label(initial_hk)} to speak | paste: $mode_desc | ui: $ui_desc | lang: $lang | Ctrl+C or Tray -> Quit")
+    print_line("[READY] Hold ${hotkey_label(cfg.initial_hk)} to speak | paste: $mode_desc | ui: $ui_desc | lang: $active_lang | Ctrl+C or Tray -> Quit")
 
     // Reusable 8-buffer scratch slice (8 * 640 = 5120 f32 samples = 320 ms).
     let scratch: Vec<f32> = Vec.filled(5120, 0.0)
 
     while !win32_should_stop() {
-        let hk = if hud_enabled { win32_hud_hotkey() } else { initial_hk }
-        let paste_mode = if hud_enabled { win32_hud_paste_mode() } else { initial_paste }
+        // Handle pending tray menu actions (language switch, rescan models, edit vocab.txt).
+        if hud_enabled {
+            let act = win32_hud_take_action()
+            if act == -2 {
+                choices = discover_lang_choices(active_model, engine.languages())
+                sync_tray_langs(choices, active_model, active_lang)
+                win32_hud_done("Models rescanned (${choices.len()})")
+                print_line("[INFO] Rescanned models: ${choices.len()} language option(s)")
+            } else if act == -3 {
+                if ensure_vocab_starter(cfg.vocab_path) && win32_open_in_editor(cfg.vocab_path) == 0 {
+                    win32_hud_done("Opened vocab.txt")
+                } else {
+                    win32_hud_warn("Could not open vocab.txt")
+                }
+            } else if act >= 0 {
+                let idx = act.to_u64()
+                if idx < choices.len() {
+                    let pick_model = choices[idx].model_path.clone()
+                    let pick_lang = choices[idx].lang_code.clone()
+                    let pick_label = choices[idx].label.clone()
+                    if pick_model == active_model {
+                        active_lang = pick_lang
+                        sync_tray_langs(choices, active_model, active_lang)
+                        win32_hud_done("Language: $pick_label")
+                        print_line("[INFO] Switched language -> $pick_label")
+                    } else {
+                        win32_hud_transcribing()
+                        print_line("[LOADING] Switching model -> $pick_model ($pick_lang)")
+                        if engine.reload(pick_model, cfg.vad_path, cfg.threads) {
+                            active_model = pick_model
+                            active_lang = pick_lang
+                            choices = discover_lang_choices(active_model, engine.languages())
+                            sync_tray_langs(choices, active_model, active_lang)
+                            win32_hud_done("Ready · $pick_label")
+                            print_line("[READY] Switched model -> $pick_label")
+                        } else {
+                            win32_hud_warn("Failed to load $pick_label")
+                            std.sys.Stdio.eprintln("tinyflow: failed to load model $pick_model")
+                        }
+                    }
+                }
+            }
+        }
+
+        let hk = if hud_enabled { win32_hud_hotkey() } else { cfg.initial_hk }
+        let paste_mode = if hud_enabled { win32_hud_paste_mode() } else { cfg.initial_paste }
 
         if !win32_is_hotkey_down(hk) {
             win32_sleep(15)
@@ -223,17 +418,22 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
             continue
         }
 
-        let session_res = try AsrSession.start(engine, lang, beam)
+        let session_res = try AsrSession.start(engine, active_lang, cfg.beam)
         let .Ok(session) = session_res else {
             let _ = win32_audio_stop_and_drain(mut scratch)
-            std.sys.Stdio.eprintln("tinyflow: failed to create TinyASR session for language '$lang'")
+            std.sys.Stdio.eprintln("tinyflow: failed to create TinyASR session for language '$active_lang'")
             if hud_enabled {
-                win32_hud_warn("Unsupported lang: $lang")
+                win32_hud_warn("Unsupported lang: $active_lang")
             }
             while !win32_should_stop() && win32_is_hotkey_down(hk) {
                 win32_sleep(20)
             }
             continue
+        }
+
+        let vocab_text = load_vocab_text(cfg.vocab_path, cfg.extra_words)
+        if !vocab_text.is_empty() {
+            session.set_context(vocab_text, cfg.vocab_score)
         }
 
         print_line("[LISTENING...]")
@@ -283,7 +483,7 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
             }
             print_line("[WARN] $warn_msg (samples: $total_samples)")
             print_line("[READY]")
-        } else if dry_run {
+        } else if cfg.dry_run {
             if hud_enabled {
                 win32_hud_done(text)
             }
@@ -306,6 +506,7 @@ priv fn run_daemon(engine: AsrEngine, initial_hk: Hotkey, initial_paste: PasteMo
     if hud_enabled {
         win32_hud_shutdown()
     }
+    AsrEngine.close(move engine)
     print_line("[STOPPED] Shutting down cleanly.")
     0
 }
@@ -322,6 +523,11 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
         return 2
     }
 
+    let vocab_score_f64 = std.num.parse_f64(args.vocab_score) catch {
+        std.Malformed { .. } => 2.0
+    }
+    let vocab_score = vocab_score_f64.to_f32()
+
     let model_path = resolve_model_path(ModelLookup {
         flag_val: args.model.clone(),
         default_rel: "models/en-es-it-pt.tzf",
@@ -334,6 +540,7 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
         filename: "silero_vad.onnx",
         env_key: "TINYFLOW_VAD",
     })
+    let vocab_path = resolve_vocab_path(args.vocab)
 
     if !ensure_model_exists(model_path, "TinyASR model", standalone) {
         return 2
@@ -343,37 +550,52 @@ pub fn run_tinyflow(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     }
 
     let threads = if args.threads == 0 { win32_default_threads() } else { args.threads }
-    let api_ver = AsrEngine.api_version()
-    print_line("[LOADING] TinyASR C API v$api_ver | threads: $threads | model: $model_path")
 
-    let engine = AsrEngine.load(model_path, vad_path, threads) catch {
-        AsrError.LoadFailed { message } => {
-            report_startup_error("tinyflow: failed to load TinyASR models: $message", standalone)
-            return 2
-        },
-        AsrError.InvalidInput { message } => {
-            report_startup_error("tinyflow: invalid path: $message", standalone)
-            return 2
-        },
-        _ => {
-            report_startup_error("tinyflow: unexpected model load failure", standalone)
-            return 2
+    if !args.wav.is_empty() {
+        let api_ver = AsrEngine.api_version()
+        print_line("[LOADING] TinyASR C API v$api_ver | threads: $threads | model: $model_path")
+        let engine = AsrEngine.load(model_path, vad_path, threads) catch {
+            AsrError.LoadFailed { message } => {
+                report_startup_error("tinyflow: failed to load TinyASR models: $message", standalone)
+                return 2
+            },
+            AsrError.InvalidInput { message } => {
+                report_startup_error("tinyflow: invalid path: $message", standalone)
+                return 2
+            },
+            _ => {
+                report_startup_error("tinyflow: unexpected model load failure", standalone)
+                return 2
+            }
         }
+        let vocab_text = load_vocab_text(vocab_path, args.words)
+        let rc = run_wav_mode(engine, args.wav, args.lang, args.beam, vocab_text, vocab_score, args.dry_run, paste_mode)
+        engine.close()
+        return rc
     }
 
-    let rc = if !args.wav.is_empty() {
-        run_wav_mode(engine, args.wav, args.lang, args.beam, args.dry_run, paste_mode)
-    } else {
-        run_daemon(engine, hk, paste_mode, args.lang, args.beam, args.dry_run, args.no_ui, standalone)
+    let cfg = DaemonConfig {
+        initial_hk: hk,
+        initial_paste: paste_mode,
+        initial_model: model_path,
+        vad_path,
+        initial_lang: args.lang.clone(),
+        threads,
+        beam: args.beam,
+        vocab_path,
+        extra_words: args.words.clone(),
+        vocab_score,
+        dry_run: args.dry_run,
+        no_ui: args.no_ui,
+        standalone,
     }
-    engine.close()
-    rc
+    run_daemon(cfg)
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { Win32Shim, TinyAsrRaw } {
         try {
-            let args = cli.parse_versioned<Args>("tinyflow", "0.1.0", std.os.args())?
+            let args = cli.parse_versioned<Args>("tinyflow", "0.2.0", std.os.args())?
             run_tinyflow(args)
         } catch {
             u => cli.report(u),

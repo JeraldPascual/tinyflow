@@ -18,7 +18,9 @@ Hold a hotkey anywhere in Windows, speak your prompt, release, and `tinyflow` tr
 
 - **Zero UWP / Microsoft Store dependencies:** Uses classic Win32 `winmm.lib` (`waveInOpen` / `waveInAddBuffer`) for 16 kHz mono PCM microphone capture, `user32.lib` (`GetAsyncKeyState`, clipboard, `SendInput`), and `kernel32.lib`. Runs cleanly on stripped/minimal Windows 11 installs.
 - **Direct Blood FFI:** `src/ffi_tinyasr.blood` binds `dkaraush/tinyasr`'s C API v10 (`tinyasr_load_file`, `tinyasr_session_new`, `tinyasr_session_push`, `tinyasr_session_finish`, `tinyasr_session_free`, `tinyasr_free`) using Blood `extern service` and a `linear struct` handle (`AsrEngine`) to enforce cleanup at compile time.
-- **Double-click & Raycast ready:** Resolves `models/` relative to `tinyflow.exe` (or `%LOCALAPPDATA%\tinyflow\models`), auto-selects up to 4 CPU threads, hides its console window automatically when double-clicked, and puts an icon in the Windows System Tray with a right-click menu to switch hotkeys, paste modes, or quit.
+- **Double-click & Raycast ready:** Resolves `models\` relative to `tinyflow.exe` (or `%LOCALAPPDATA%\tinyflow\models`), auto-selects up to 4 CPU threads, hides its console window automatically when double-clicked, and puts an icon in the Windows System Tray with live controls for **Language / Model**, **Hotkey**, **Paste Mode**, **Custom Vocabulary (`vocab.txt`)**, and **Start with Windows**.
+- **Custom vocabulary biasing:** Edit `vocab.txt` right from the System Tray (or pass `--vocab` / `--words`) to boost niche names, acronyms, and slang via `tinyasr_session_set_context`—changes take effect on your very next dictation.
+- **Live language & model switching:** Drop additional TinyASR `.tzf` models (like `ja.tzf` via `.\scripts\download-models.ps1 -ModelName ja.tzf`) into `models\` and switch languages live from the tray menu without restarting.
 - **Small Win32 C shims:** `c/win32_shim.c` and `c/win32_hud.c` (compiled automatically by Blood's `Ffi.windows.c_sources`) handle WinMM ring-buffer polling (no driver callback deadlocks), clipboard UTF-16 conversion with retry on busy locks, `SendInput` paste/typing injection, System Tray menu (`Shell_NotifyIconW`), and an anti-aliased bottom-center floating pill HUD (`UpdateLayeredWindow` + `WS_EX_NOACTIVATE` so it never steals keyboard focus).
 - **Offline & private:** Zero network requests during dictation. Models sit on disk (~32 MiB `.tzf` + ~2 MiB `silero_vad.onnx`).
 
@@ -94,6 +96,9 @@ This fetches and extracts `models\en-es-it-pt.tzf` and `models\silero_vad.onnx` 
 | `--paste <mode>` | `-p` | `ctrl-v` | Text injection mode: `ctrl-v`, `shift-insert`, or `type` |
 | `--threads <n>` | `-t` | `0` | TinyASR CPU worker threads (`0` = auto, up to 4 cores) |
 | `--beam <n>` | | `0` | Full-context beam width (`0` = default `4`, `1` = greedy/fastest) |
+| `--vocab <path>` | | | Custom vocabulary file (auto-loads `vocab.txt` beside `tinyflow.exe` if present) |
+| `--words <csv>` | `-w` | | Comma-separated extra words to bias recognition (e.g. `-w "Blood,TinyASR,Raycast"`) |
+| `--vocab-score <n>` | | `2.0` | Context biasing boost score for custom vocabulary |
 | `--dry-run` | | `false` | Print transcript in terminal without touching clipboard or sending keys |
 | `--no-ui` | | `false` | Disable the floating bottom-center HUD pill (terminal status only) |
 | `--wav <path>` | | | Transcribe a 16 kHz mono 16-bit PCM WAV file once and exit |

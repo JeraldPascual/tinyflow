@@ -18,6 +18,8 @@ extern service TinyAsrRaw {
     fn version() -> u32 = "tinyasr_version"
     fn load_file(asr_path: std.ffi.CStr, vad_path: std.ffi.CStr, mut err: [u8]) -> Option<TinyAsrModels> = "tinyasr_load_file"
     fn set_threads(m: TinyAsrModels, threads: u32) = "tinyasr_set_threads"
+    fn lang_count(m: TinyAsrModels) -> u32 = "tinyasr_lang_count"
+    fn lang_at(m: TinyAsrModels, idx: u32) -> Option<std.ffi.CStr> = "tinyasr_lang"
     fn free_models(m: TinyAsrModels) = "tinyasr_free"
     fn session_new(
         m: TinyAsrModels,
@@ -27,6 +29,13 @@ extern service TinyAsrRaw {
         low_cpu: i32,
         mut err: [u8]
     ) -> Option<TinyAsrSession> = "tinyasr_session_new"
+    fn session_set_context(
+        s: TinyAsrSession,
+        title: Option<std.ffi.CStr>,
+        description: Option<std.ffi.CStr>,
+        caption: Option<std.ffi.CStr>,
+        score: f32
+    ) = "tinyasr_session_set_context"
     fn session_push(s: TinyAsrSession, pcm: [f32]) -> Option<std.ffi.CStr> = "tinyasr_session_push"
     fn session_finish(s: TinyAsrSession) -> Option<std.ffi.CStr> = "tinyasr_session_finish"
     fn session_free(s: TinyAsrSession) = "tinyasr_session_free"
@@ -80,6 +89,44 @@ pub fn AsrEngine.api_version() -> u32 needs { TinyAsrRaw } {
     TinyAsrRaw.version()
 }
 
+pub fn AsrEngine.languages(e: AsrEngine) -> Vec<str> needs { TinyAsrRaw } {
+    let n = TinyAsrRaw.lang_count(e.models).to_u64()
+    let out: Vec<str> = []
+    for i in 0..n {
+        if TinyAsrRaw.lang_at(e.models, i.to_u32()) is .Some(cs) {
+            if (try cs.to_str()) is .Ok(code) {
+                if !code.is_empty() {
+                    out.push(code)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn AsrEngine.reload(mut e: AsrEngine, asr_path: str, vad_path: str, threads: u32) -> bool needs { TinyAsrRaw } {
+    provide { std.mem.Arena } {
+        let .Ok(c_asr) = try std.ffi.CStr.from_str(asr_path) else {
+            return false
+        }
+        let .Ok(c_vad) = try std.ffi.CStr.from_str(vad_path) else {
+            return false
+        }
+        let err_buf: Vec<u8> = Vec.filled(512, 0)
+        let loaded = TinyAsrRaw.load_file(c_asr, c_vad, mut err_buf.items.slice_mut(0, err_buf.len()))
+        let .Some(m) = loaded else {
+            return false
+        }
+        if threads > 0 {
+            TinyAsrRaw.set_threads(m, threads)
+        }
+        let old = e.models
+        e.models = m
+        TinyAsrRaw.free_models(old)
+        true
+    }
+}
+
 pub fn AsrEngine.close(move e: AsrEngine) needs { TinyAsrRaw } {
     let AsrEngine { models } = e
     TinyAsrRaw.free_models(models)
@@ -112,6 +159,24 @@ pub fn AsrSession.start(e: AsrEngine, lang: str, beam: u32) -> AsrSession needs 
         AsrSession {
             handle: h,
             committed: [],
+        }
+    }
+}
+
+pub fn AsrSession.set_context(s: AsrSession, vocab_text: str, score: f32) needs { TinyAsrRaw } {
+    let trimmed = vocab_text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(trimmed)) is .Ok(c_vocab) {
+            TinyAsrRaw.session_set_context(
+                s.handle,
+                .Some(c_vocab),
+                Option<std.ffi.CStr>.None,
+                Option<std.ffi.CStr>.None,
+                score
+            )
         }
     }
 }
@@ -218,6 +283,72 @@ priv fn read_u32_le(b: [u8], off: u64) -> u32 {
     let b2 = b[off + 2].to_u32()
     let b3 = b[off + 3].to_u32()
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Parse newline-separated vocabulary text (ignoring `#` comments) plus optional comma-separated CLI words
+/// into a single context-biasing string for `tinyasr_session_set_context`.
+pub fn parse_vocab_lines(raw_file: str, extra_csv: str) -> str {
+    let items: Vec<str> = []
+    for line in raw_file.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("#") {
+            items.push(t)
+        }
+    }
+    for part in extra_csv.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            items.push(t)
+        }
+    }
+    std.text.join(items, ", ")
+}
+
+/// Infer language codes from a TinyASR `.tzf` model filename (e.g. `en-es-it-pt.tzf` -> `["en", "es", "it", "pt"]`).
+pub fn langs_from_model_filename(filename: str) -> Vec<str> {
+    let stem = if filename.ends_with(".tzf") {
+        let n = filename.len()
+        let v: view str = filename[0..n - 4]
+        v.to_owned()
+    } else {
+        filename.clone()
+    }
+    let out: Vec<str> = []
+    for part in stem.split("-") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn friendly_lang_label(code: str) -> str {
+    if code == "en" {
+        "English (en)"
+    } else if code == "es" {
+        "Spanish (es)"
+    } else if code == "it" {
+        "Italian (it)"
+    } else if code == "pt" {
+        "Portuguese (pt)"
+    } else if code == "ja" {
+        "Japanese (ja)"
+    } else if code == "ko" {
+        "Korean (ko)"
+    } else if code == "zh" {
+        "Chinese (zh)"
+    } else if code == "fr" {
+        "French (fr)"
+    } else if code == "de" {
+        "German (de)"
+    } else if code == "ru" {
+        "Russian (ru)"
+    } else if code == "uk" {
+        "Ukrainian (uk)"
+    } else {
+        code.clone()
+    }
 }
 
 /// Decode a standard 16 kHz, 16-bit signed PCM mono WAV file into normalized `f32` samples.

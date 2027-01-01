@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <shellapi.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,6 +110,90 @@ void tf_show_error_box(const uint8_t *utf8, size_t utf8_len) {
         MessageBoxW(NULL, wbuf, L"tinyflow", MB_OK | MB_ICONERROR);
     }
     free(wbuf);
+}
+
+static const wchar_t *TF_RUN_SUBKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t *TF_RUN_VALUE = L"tinyflow";
+
+int32_t tf_autostart_is_enabled(void) {
+    HKEY hkey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, TF_RUN_SUBKEY, 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
+        return 0;
+    }
+    DWORD type = 0;
+    DWORD cb = 0;
+    LONG rc = RegQueryValueExW(hkey, TF_RUN_VALUE, NULL, &type, NULL, &cb);
+    RegCloseKey(hkey);
+    return (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && cb > sizeof(wchar_t)) ? 1 : 0;
+}
+
+int32_t tf_autostart_set(int32_t enable) {
+    HKEY hkey = NULL;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, TF_RUN_SUBKEY, 0, KEY_SET_VALUE, &hkey);
+    if (rc != ERROR_SUCCESS) {
+        return (int32_t)rc;
+    }
+    if (enable) {
+        wchar_t wpath[MAX_PATH * 4];
+        DWORD wlen = GetModuleFileNameW(NULL, wpath, (DWORD)(sizeof(wpath) / sizeof(wpath[0]) - 3));
+        if (wlen == 0) {
+            RegCloseKey(hkey);
+            return 1;
+        }
+        wchar_t quoted[MAX_PATH * 4 + 4];
+        quoted[0] = L'"';
+        memcpy(quoted + 1, wpath, (size_t)wlen * sizeof(wchar_t));
+        quoted[wlen + 1] = L'"';
+        quoted[wlen + 2] = L'\0';
+        DWORD bytes = (DWORD)((wlen + 3) * sizeof(wchar_t));
+        rc = RegSetValueExW(hkey, TF_RUN_VALUE, 0, REG_SZ, (const BYTE *)quoted, bytes);
+    } else {
+        rc = RegDeleteValueW(hkey, TF_RUN_VALUE);
+        if (rc == ERROR_FILE_NOT_FOUND) {
+            rc = ERROR_SUCCESS;
+        }
+    }
+    RegCloseKey(hkey);
+    return (rc == ERROR_SUCCESS) ? 0 : (int32_t)rc;
+}
+
+int32_t tf_open_in_editor(const uint8_t *utf8_path, size_t utf8_len) {
+    if (utf8_path == NULL || utf8_len == 0) {
+        return 1;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8_path, (int)utf8_len, NULL, 0);
+    if (wlen <= 0) {
+        return 2;
+    }
+    wchar_t *wbuf = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
+    if (wbuf == NULL) {
+        return 3;
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8_path, (int)utf8_len, wbuf, wlen);
+    int32_t rc = 4;
+    if (written > 0) {
+        wbuf[written] = L'\0';
+        for (int i = 0; i < written; i++) {
+            if (wbuf[i] == L'/') {
+                wbuf[i] = L'\\';
+            }
+        }
+        INT_PTR res = (INT_PTR)ShellExecuteW(NULL, L"open", wbuf, NULL, NULL, SW_SHOWNORMAL);
+        if (res <= 32) {
+            wchar_t *quoted = (wchar_t *)malloc((size_t)(written + 3) * sizeof(wchar_t));
+            if (quoted != NULL) {
+                quoted[0] = L'"';
+                memcpy(quoted + 1, wbuf, (size_t)written * sizeof(wchar_t));
+                quoted[written + 1] = L'"';
+                quoted[written + 2] = L'\0';
+                res = (INT_PTR)ShellExecuteW(NULL, L"open", L"notepad.exe", quoted, NULL, SW_SHOWNORMAL);
+                free(quoted);
+            }
+        }
+        rc = (res > 32) ? 0 : 5;
+    }
+    free(wbuf);
+    return rc;
 }
 
 uint32_t tf_audio_device_count(void) {
