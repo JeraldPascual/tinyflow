@@ -69,3 +69,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: tinyflow-windows-x86_64.exe
+
+  winget:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Publish to WinGet
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: JeraldPascual.tinyflow
+          installers-regex: '\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
